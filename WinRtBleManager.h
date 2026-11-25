@@ -64,9 +64,11 @@ public:
     // GATT connection — devices are NOT held.
     //   timeout_ms: how long to listen (ms). Use 3000-5000 for a "refresh"
     //               UI call, 1000-1500 for a quick probe in tests.
+    //   matchName:  if non-empty, the scan exits as soon as a device with
+    //               this exact advertisement name is seen (case-insensitive).
     //   Returns a deduped list of Hismith/Wildolo/Fredorch devices seen.
     // -----------------------------------------------------------------
-    std::vector<BleDeviceInfo> findHismithDevices(int timeout_ms = 10000);
+    std::vector<BleDeviceInfo> findHismithDevices(int timeout_ms = 10000, const QString& matchName = QString());
 
     // -----------------------------------------------------------------
     // PHASE 2: Synchronous targeted connection. Identifies the device model
@@ -131,17 +133,21 @@ public:
     bool sendRawFrame(const std::vector<uint8_t>& frame);
 
     // -----------------------------------------------------------------
-    // PHASE 3e: Queued raw-frame write (NO LATEST-WINS cancel).
-    //   Fire-and-forget: dispatches WriteValueWithoutResponse and stores
-    //   the IAsyncOperation in a 32-slot ring buffer so it is not destroyed
-    //   (GC'd) before the driver completes it — the depth is sized so old
-    //   ops survive a 200-300 ms GattStatus stall on the YXLinksSPP bridge
-    //   without being wrapped-over and released. Multiple queued writes
-    //   are bundled by the Windows BLE driver into a single connection
-    //   event, reducing 3-frame sequences (Play OFF + Step + Play ON)
-    //   from ~150 ms to ~20-30 ms.
+    // PHASE 3e: Queued raw-frame write — STRICT SEQUENTIAL queue
+    // (NO LATEST-WINS cancel).
+    //   Frames are buffered in a FIFO (max kQueuedWritesDepth) and
+    //   dispatched ONE AT A TIME: the next WriteValueWithoutResponse is
+    //   started only from the previous op's Completed callback. This
+    //   prevents the WinRT stack from canceling the previous op when a
+    //   new write to the same characteristic starts (the benign-but-noisy
+    //   "AsyncStatus: Canceled" quirk) and gives every frame a natural
+    //   driver-completion pacing. The in-flight IAsyncOperation is stored
+    //   in pimpl so it is not destroyed (GC'd) before the driver
+    //   completes it.
+    //   Fire-and-forget: returns true if the frame was accepted into the
+    //   queue (or dispatched immediately), false when not connected, the
+    //   queue is full, or WinRT rejected the dispatch.
     //   Thread-safe; safe to call from the worker thread.
-    //   Returns true if the write was dispatched to WinRT.
     // -----------------------------------------------------------------
     bool sendRawFrameQueued(const std::vector<uint8_t>& frame);
 
@@ -154,6 +160,35 @@ public:
     // left the radio yet. Thread-safe.
     // -----------------------------------------------------------------
     int inFlightWriteCount() const;
+
+    // -----------------------------------------------------------------
+    // Number of QUEUED (sendRawFrameQueued) writes whose GATT Completed
+    // delegate reported a NON-success outcome (AsyncStatus != Completed
+    // or GattCommunicationStatus != Success). Used by
+    // FredorchF21sController::connectWithAddress() to verify that the
+    // Program Mode init sequence was actually delivered to the radio —
+    // the WinRT driver can silently CANCEL the very first write after a
+    // cold connect, leaving the device in Pattern mode while the
+    // controller believes it is in Program Mode. Thread-safe.
+    // -----------------------------------------------------------------
+    int queuedWriteFailureCount() const;
+
+    // -----------------------------------------------------------------
+    // Number of QUEUED writes whose Completed delegate reported a HARD
+    // failure: AsyncStatus == Error, or AsyncStatus == Completed with
+    // GattCommunicationStatus != Success. Canceled ops are NOT counted
+    // here (they are tracked in queuedWriteFailureCount and may be a
+    // WinRT reporting artifact on WriteWithoutResponse after a cold
+    // connect — the payload was usually already handed to the radio).
+    // Used by FredorchF21sController::connectWithAddress() to decide
+    // whether the init sequence really needs to be re-run.
+    // -----------------------------------------------------------------
+    int queuedWriteHardFailureCount() const;
+
+    // Reset BOTH the queued-write failure and hard-failure counters to
+    // zero (call before a batch of frames whose delivery you want to
+    // verify).
+    void resetQueuedWriteFailureCount();
 
     // -----------------------------------------------------------------
     // PHASE 3d: Send an arbitrary raw byte frame and wait for the GATT
@@ -233,6 +268,12 @@ private:
     // short label used in the Completed-delegate log line.
     bool dispatchRawFrame(const std::vector<uint8_t>& payload,
                           const char* contextTag);
+
+    // Strict sequential queue (sendRawFrameQueued): dispatches the next
+    // pending frame exactly when the previous op has completed. MUST be
+    // called with m_mtx held. Returns true if the frame was dispatched to
+    // WinRT (or the queue was already empty).
+    bool startNextQueuedWriteLocked();
 
     // Core raw-frame dispatch + wait (blocking variant). Shared by
     // sendSpeedCommandAndWait() and sendRawFrameAndWait().

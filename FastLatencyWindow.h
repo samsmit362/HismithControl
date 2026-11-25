@@ -198,7 +198,7 @@ public:
         // Allow the window to receive keyboard focus
         setFocusPolicy(Qt::StrongFocus);
 
-        QScreen* current_screen = this->screen(); // Получаем экран самого виджета
+        QScreen* current_screen = this->screen(); // Get the screen of the widget itself
         if (current_screen) {
             m_current_hz = current_screen->refreshRate();
 

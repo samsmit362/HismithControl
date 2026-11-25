@@ -87,6 +87,11 @@
 //   slot 2 : ThreadedCapture::capture_loop — OpenCV frame pump.
 //   slot 3 : ThreadedPlayerStatus::status_loop — HTTP poll of the
 //            video player (QNetworkAccessManager).
+//   slot 4 : FredorchF21sController::workerLoop — the dedicated BLE
+//            worker that owns all WinRT GATT frame emission. Keeping it
+//            on its own P-core prevents BLE write bursts (moveTo batches)
+//            from stealing CPU time from ThreadedCapture and causing
+//            frame-drop jitter during funscript playback.
 //
 // Call sites (T3 of the project plan, unchanged)
 // ----------------------------------------------
@@ -97,6 +102,7 @@
 //   5. mainwindow.cpp — GetStatisticsWorker::doWork          -> slot 1
 //   6. mainwindow.cpp — TestWorker::doWork                   -> slot 1
 //   7. mainwindow.cpp — PerfWorker::doWork                   -> slot 1
+//   8. FredorchF21sController.cpp — workerLoop               -> slot 4
 //
 // Semantics
 // ---------
@@ -156,6 +162,7 @@ namespace ThreadAffinity
     extern const char* const kTagWorkerMainLoop;
     extern const char* const kTagThreadedCapture;
     extern const char* const kTagThreadedPlayer;
+    extern const char* const kTagFredorchWorker;
 
     // -----------------------------------------------------------------
     // Level-C P-core discovery (Win10 21H1+)
@@ -264,13 +271,13 @@ namespace ThreadAffinity
 
         if (n == 0)
         {
-            // Auto mode: default = 4 pin targets. 4 matches the current
+            // Auto mode: default = 5 pin targets. 5 matches the current
             // number of latency-critical call-sites in this project (UI,
-            // worker, capture, playerStatus — see the slot table at the
-            // top of this file). Raising kAutoPinDefault only makes sense
-            // after the 5th thread is introduced; until then it is
-            // inert (nothing would use slots >= 4).
-            constexpr int kAutoPinDefault = 4;
+            // worker, capture, playerStatus, Fredorch BLE worker — see the
+            // slot table at the top of this file). On systems with fewer
+            // P-cores the value is clamped to hardCap and higher slots
+            // simply skip pinning (pinCurrentThread() logs a SKIPPED line).
+            constexpr int kAutoPinDefault = 5;
             return (kAutoPinDefault < hardCap) ? kAutoPinDefault : hardCap;
         }
         return (n < hardCap) ? n : hardCap;

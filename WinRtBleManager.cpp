@@ -23,6 +23,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <deque>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -154,9 +155,50 @@ struct WinRtBleManager::Impl
     BluetoothLEDevice device { nullptr };
     GattCharacteristic txCharacteristic { nullptr };
 
+    // Fredorch FFB2 Rx characteristic — MUST be stored here (strong COM ref)
+    // so the ValueChanged subscription survives beyond the handshake
+    // coroutine. Without it the COM object is released at co_return and
+    // all registered event handlers are silently destroyed.
+    GattCharacteristic rxCharacteristic { nullptr };
+
+    // Explicit GATT session (MaintainConnection=true) opened during the
+    // Fredorch handshake. Held here (strong COM ref) so the driver keeps the
+    // link in "active session" mode for the full lifetime of the BLE link —
+    // this is what allows RequestPreferredConnectionParameters(ThroughputOptimized)
+    // to be accepted instead of coming back DeviceNotAvailable (Windows
+    // treats subscription-only connections as background/on-demand).
+    winrt::Windows::Devices::Bluetooth::GenericAttributeProfile::GattSession gattSession { nullptr };
+
     // Counts how many WriteValueAsync operations are currently in flight.
     // disconnectDevice waits for this to drain before dropping `device`.
     std::atomic<int> inFlightWrites { 0 };
+
+    // -------------------------------------------------------------------------
+    // Count of QUEUED (sendRawFrameQueued) writes whose Completed delegate
+    // reported a non-success outcome (AsyncStatus != Completed, i.e. the
+    // op was Canceled/Error, or GattCommunicationStatus != Success).
+    //
+    // Why: the WinRT driver can CANCEL the very first WriteWithoutResponse
+    // after a cold GATT connect (observed in execution.log: the first
+    // queued init frame reporting AsyncStatus: Canceled while
+    // sendFrameInternal still returned "queued OK"). A lost mode=Program
+    // frame leaves the F21S in Pattern mode and every subsequent moveTo()
+    // is silently ignored. FredorchF21sController::connectWithAddress()
+    // uses this counter (reset before the init sequence) to verify actual
+    // delivery and re-run the init.
+    // -------------------------------------------------------------------------
+    std::atomic<int> queuedWriteFailures { 0 };
+
+    // -------------------------------------------------------------------------
+    // HARD failures only (AsyncStatus == Error, or Completed with
+    // GattStatus != Success). Canceled ops are excluded: on
+    // WriteWithoutResponse after a cold GATT connect the WinRT driver
+    // frequently reports Canceled even though the payload was already
+    // handed to the radio (observed in execution.log: device responds to
+    // frames that were reported as Canceled). connectWithAddress treats
+    // only hard failures as a real delivery loss that requires a retry.
+    // -------------------------------------------------------------------------
+    std::atomic<int> queuedWriteHardFailures { 0 };
 
     // -------------------------------------------------------------------------
     // Latest outstanding WriteValueAsync handle — LATEST-WINS coalescing:
@@ -179,28 +221,35 @@ struct WinRtBleManager::Impl
         winrt::Windows::Devices::Bluetooth::GenericAttributeProfile::GattCommunicationStatus> pendingWrite;
 
     // -------------------------------------------------------------------------
-    // Ring buffer for sendRawFrameQueued() (protocol-framed writes like
-    // Modbus sequences, e.g. Fredorch Play OFF + Step + Play ON). Holds
-    // strong references to the last kQueuedWritesDepth queued IAsyncOperations
-    // so the WinRT runtime does not destroy (GC) them before the BLE driver
-    // has flushed them to the radio.
+    // Strict sequential write queue for sendRawFrameQueued() (protocol-framed
+    // writes like Modbus sequences, e.g. Fredorch Play OFF + Step + Play ON).
     //
-    // Why depth 32 (not 8): if GattStatus on the YXLinksSPP bridge hangs or
-    // returns with a 200-300 ms delay, a shallow buffer (8) would wrap around
-    // and overwrite (release) ops that have not yet completed, tearing them
-    // down on the C++ side. With 32 slots, old asyncOps are guaranteed to
-    // live until natural completion. A typical moveTo burst is 3 frames;
-    // 32 slots comfortably holds ~10 bursts even under worst-case stall.
+    // Design (sequential one-in-flight queue):
+    //   - queuedFrames is a FIFO of raw frames waiting to be dispatched.
+    //   - queuedInFlight holds the IAsyncOperation of the single write that
+    //     is currently in flight (strong ref, so the runtime cannot GC it).
+    //   - queuedDispatchPending marks that a dispatch is scheduled/running,
+    //     so startNextQueuedWriteLocked() re-entrancy (the Completed
+    //     callback fires on this thread and re-enters the queue) is safe.
     //
-    // No LATEST-WINS cancel: the Windows driver bundles queued writes into
-    // a single connection event (one 15-30 ms radio interval instead of one
-    // per write). Guarded by m_mtx.
+    // The NEXT WriteValueWithoutResponse is started ONLY from the previous
+    // op's Completed callback. This avoids the "AsyncStatus: Canceled" quirk
+    // (WinRT cancels an earlier op of the same characteristic when a new
+    // write starts while the old one is still in flight) and paces frames at
+    // natural driver completion instead of bundling them all at once.
+    //
+    // Depth 32 bounds memory; when full, new frames are dropped with a
+    // warning (caller — the Fredorch worker — treats a false return as
+    // "frame lost" and the next batch retries the whole sequence).
+    //
+    // All members guarded by m_mtx.
     // -------------------------------------------------------------------------
     static constexpr int kQueuedWritesDepth = 32;
+    std::deque<std::vector<uint8_t>> queuedFrames;
     winrt::Windows::Foundation::IAsyncOperation<
         winrt::Windows::Devices::Bluetooth::GenericAttributeProfile::GattCommunicationStatus>
-        queuedWrites[kQueuedWritesDepth];
-    int queuedWriteIndex { 0 };
+        queuedInFlight;
+    bool queuedDispatchPending { false };
 
     // Diagnostic state set by disconnectDevice()'s drain loop so the final
     // log line can report precise drain outcome instead of the opaque
@@ -257,7 +306,7 @@ WinRtBleManager::~WinRtBleManager()
 // Phase 1: findHismithDevices — scan WITHOUT holding any device
 // ---------------------------------------------------------------------------
 std::vector<BleDeviceInfo>
-WinRtBleManager::findHismithDevices(int timeout_ms)
+WinRtBleManager::findHismithDevices(int timeout_ms, const QString& matchName)
 {
     if (timeout_ms <= 0)
     {
@@ -277,7 +326,7 @@ WinRtBleManager::findHismithDevices(int timeout_ms)
     auto watcher = BluetoothLEAdvertisementWatcher();
     watcher.ScanningMode(BluetoothLEScanningMode::Active);
 
-    watcher.Received([this, &entries, &localMtx](
+    watcher.Received([this, &entries, &localMtx, &loop, &matchName](
         const BluetoothLEAdvertisementWatcher&,
         const BluetoothLEAdvertisementReceivedEventArgs& args)
     {
@@ -305,6 +354,14 @@ WinRtBleManager::findHismithDevices(int timeout_ms)
             }
         }
         entries.push_back({ qName, address });
+
+        // Early exit: if a specific target name was requested and this
+        // device matches, stop scanning immediately.
+        if (!matchName.isEmpty()
+            && qName.compare(matchName, Qt::CaseInsensitive) == 0)
+        {
+            QMetaObject::invokeMethod(&loop, &QEventLoop::quit, Qt::QueuedConnection);
+        }
     });
 
     watcher.Start();
@@ -346,6 +403,105 @@ WinRtBleManager::findHismithDevices(int timeout_ms)
 // is destroyed; a later coroutine resume calling set_value() on the
 // dead promise would dereference a freed std::mutex (Access Violation).
 using HandshakePromise = std::shared_ptr<std::promise<bool>>;
+
+// ---------------------------------------------------------------------------
+// Best-effort low-latency connection-parameter request (Win11 SDK 22000+).
+//
+// Why a helper with retry: firing the request right after
+// FromBluetoothAddressAsync() frequently returns DeviceNotAvailable (status 2)
+// because the physical link is not yet up at that point (observed in
+// execution.log: request fired 438ms before the GATT services were resolvable).
+// By the end of the handshake (services + FFB2 CCCD written) the link is
+// proven up, so a request at that point succeeds.
+//
+// The helper retries up to 3 times at 150ms intervals to cover the
+// "device link OK but firmware still processing" window and is fully
+// non-fatal: the link works either way, just with a wider default interval.
+// ---------------------------------------------------------------------------
+static void requestThroughputOptimized(const BluetoothLEDevice& device,
+                                       const char* tag)
+{
+    constexpr int kAttempts   = 3;
+    constexpr int kRetryGapMs = 150;
+    for (int attempt = 1; attempt <= kAttempts; ++attempt)
+    {
+        try
+        {
+            const auto request = device.RequestPreferredConnectionParameters(
+                BluetoothLEPreferredConnectionParameters::ThroughputOptimized());
+            const auto status = request.Status();
+            qInfo().noquote()
+                << tag << ": ThroughputOptimized attempt" << attempt
+                << "status:" << static_cast<int>(status)
+                << "(0=Unspecified, 1=Success, 2=DeviceNotAvailable, 3=AccessDenied)";
+            if (status == BluetoothLEPreferredConnectionParametersRequestStatus::Success)
+                return;
+        }
+        catch (const winrt::hresult_error& ex)
+        {
+            qWarning().noquote()
+                << tag << ": RequestPreferredConnectionParameters threw (attempt"
+                << attempt << "):"
+                << QString::fromWCharArray(ex.message().c_str());
+        }
+        if (attempt < kAttempts)
+            std::this_thread::sleep_for(std::chrono::milliseconds(kRetryGapMs));
+    }
+}
+
+// Subscribes the ConnectionParametersChanged event so that a successful
+// ThroughputOptimized request is visible in the log (and a firmware-side
+// rejection of the parameter exchange is not silently swallowed).
+// Reuses impl->connectParamsToken (only one device is connected at a time,
+// so a single token slot is sufficient).
+static void subscribeConnectionParametersChanged(const BluetoothLEDevice& device,
+                                                 WinRtBleManager::Impl* impl,
+                                                 const char* tag)
+{
+    try
+    {
+        impl->connectParamsToken = device.ConnectionParametersChanged(
+            [tag](const BluetoothLEDevice& dev,
+                  winrt::Windows::Foundation::IInspectable const&)
+            {
+                try
+                {
+                    const auto devName = dev.Name();
+                    qInfo().noquote()
+                        << tag << ": ConnectionParametersChanged fired — the link"
+                        << "re-negotiated its Connection Interval (device:"
+                        << (devName.empty() ? winrt::hstring(L"<unnamed>") : devName)
+                        << "). Empirical write latency is the real signal:"
+                        << " if echo RTT dropped to ~15-30ms the request was"
+                        << "accepted; if it stayed ~100-200ms the firmware kept"
+                        << "its wider profile and the request was ignored.";
+                }
+                catch (const winrt::hresult_error& ex)
+                {
+                    qWarning().noquote()
+                        << tag << ": ConnectionParametersChanged WinRT exception:"
+                        << QString::fromWCharArray(ex.message().c_str());
+                }
+                catch (const std::exception& ex)
+                {
+                    qWarning().noquote()
+                        << tag << ": ConnectionParametersChanged C++ exception:"
+                        << ex.what();
+                }
+                catch (...)
+                {
+                    qWarning() << tag << ": ConnectionParametersChanged unknown exception";
+                }
+            });
+        qDebug().noquote() << tag << ": ConnectionParametersChanged subscribed";
+    }
+    catch (const winrt::hresult_error& ex)
+    {
+        qWarning().noquote()
+            << tag << ": subscribeConnectionParametersChanged threw:"
+            << QString::fromWCharArray(ex.message().c_str());
+    }
+}
 
 static winrt::Windows::Foundation::IAsyncAction
 connectHandshakeImpl(
@@ -405,110 +561,12 @@ connectHandshakeImpl(
         impl->device = device;
         qDebug().noquote() << "Handshake: device link OK";
 
-        // 1b. REQUEST LOW-LATENCY CONNECTION PARAMETERS.
-        //
-        // API (Win11 SDK 22000, IBluetoothLEDevice6):
-        //   BluetoothLEDevice::RequestPreferredConnectionParameters(params)
-        //   -> BluetoothLEPreferredConnectionParametersRequest
-        // The request object exposes a Status():
-        //   Success / DeviceNotAvailable / AccessDenied
-        // Windows queues LL_Exchange_Connection_Parameters_Request on the
-        // link with the values we asked for and the device may accept,
-        // reject, or negotiate to a wider window on its own.
-        //
-        // Default Windows intervals are 30-50ms (widening to 100-200ms on
-        // idle) — that is the primary source of the 13-100ms jitter observed
-        // in sendSpeedCommand dispatches. ThroughputOptimized() is the
-        // low-latency profile exposed in SDK 22000:
-        //   ConnectionInterval : 7.5 - 15 ms (min 6 / max 12 in 1.25ms units)
-        //   SlaveLatency       : 0 (no "skip N events" mode)
-        try
-        {
-            const auto request = device.RequestPreferredConnectionParameters(
-                BluetoothLEPreferredConnectionParameters::ThroughputOptimized());
-            const auto status = request.Status();
-            switch (status)
-            {
-            case BluetoothLEPreferredConnectionParametersRequestStatus::Success:
-                qDebug().noquote()
-                    << "Handshake: ThroughputOptimized — Success (queued)";
-                break;
-            case BluetoothLEPreferredConnectionParametersRequestStatus::DeviceNotAvailable:
-                qWarning().noquote()
-                    << "Handshake: ThroughputOptimized — DeviceNotAvailable; "
-                    << "link may not be up yet — request will still be queued.";
-                break;
-            case BluetoothLEPreferredConnectionParametersRequestStatus::AccessDenied:
-                qWarning().noquote()
-                    << "Handshake: ThroughputOptimized — AccessDenied; "
-                    << "Bluetooth may be policy-locked by Group Policy / enterprise settings.";
-                break;
-            default:
-                qDebug().noquote()
-                    << "Handshake: ThroughputOptimized — Unspecified "
-                    << "(queued; the ConnectionParametersChanged event will "
-                    << "log the final negotiated values)";
-                break;
-            }
-        }
-        catch (const winrt::hresult_error& ex)
-        {
-            // Non-fatal — the link still works, just with a wider default interval.
-            qWarning().noquote()
-                << "Handshake: RequestPreferredConnectionParameters threw:"
-                << QString::fromWCharArray(ex.message().c_str());
-        }
+        // 1b/1c. Low-latency connection parameters (ThroughputOptimized) and
+        // the ConnectionParametersChanged subscription are requested at the
+        // END of the handshake, after the GATT link is proven up. Firing
+        // here (right after FromBluetoothAddressAsync) reliably returned
+        // DeviceNotAvailable — execution.log 2026-12-04 12:47:53.
 
-        // 1c. SUBSCRIBE to ConnectionParametersChanged to LOG that a
-        // parameter change actually happened (and that our request was
-        // processed rather than silently dropped). SDK 22000's
-        // signature for this event is
-        //   (BluetoothLEDevice, IInspectable)
-        // so we cannot read the new parameters from the event args directly.
-        // Firing the logger proves the exchange happened; the user can
-        // verify the final interval in Windows Bluetooth settings if needed,
-        // but the empirical latency measurements tell the truth.
-        //
-        // The event_token lives in Impl (pimpl->connectParamsToken). We do
-        // NOT explicitly revoke it: dropping `pimpl->device` in
-        // disconnectDevice() destroys the COM object and auto-detaches
-        // its handlers. The token slot just holds the
-        // remove_ConnectionParametersChanged binding alive.
-        //
-        // Callback thread: WinRT worker pool (not the Qt UI thread). The
-        // handler only emits a log line — no shared mutable state.
-impl->connectParamsToken = device.ConnectionParametersChanged(
-    [](const BluetoothLEDevice& dev,
-       winrt::Windows::Foundation::IInspectable const&)
-    {
-        try
-        {
-            const auto devName = dev.Name();
-            qDebug().noquote()
-                << "Handshake: ConnectionParametersChanged fired - the link "
-                << "re-negotiated its Connection Interval. (Device: "
-                << (devName.empty() ? winrt::hstring(L"<unnamed>") : devName)
-                << "). If the measured write latency dropped to ~7-15ms,"
-                << " the request was accepted; if it stayed in the 30-100ms"
-                << " range, the firmware kept its wider profile.";
-        }
-        catch (const winrt::hresult_error& ex)
-        {
-            qWarning().noquote()
-                << "ConnectionParametersChanged: WinRT exception:"
-                << QString::fromWCharArray(ex.message().c_str());
-        }
-        catch (const std::exception& ex)
-        {
-            qWarning().noquote()
-                << "ConnectionParametersChanged: C++ exception:"
-                << ex.what();
-        }
-        catch (...)
-        {
-            qWarning() << "ConnectionParametersChanged: unknown exception";
-        }
-    });
 
         // 2. Resolve the INFO service (FF90).
         const auto infoSvcResult = co_await device.GetGattServicesForUuidAsync(SERVICE_INFO_UUID);
@@ -615,6 +673,14 @@ impl->connectParamsToken = device.ConnectionParametersChanged(
             impl->device = device;
             impl->txCharacteristic = txCharResult.Characteristics().GetAt(0);
         }
+
+        // 6b. Request low-latency connection parameters NOW — the GATT link
+        // is fully established (services + TX char resolved), so the request
+        // no longer comes back DeviceNotAvailable. Retries up to 3x,
+        // non-fatal either way.
+        requestThroughputOptimized(device, "Handshake");
+        subscribeConnectionParametersChanged(device, impl, "Handshake");
+
         self->setLastError(QString()); // clear any prior diagnostic
         complete(true);
         qDebug().noquote() << "Handshake: SUCCESS — TX pipeline ready";
@@ -858,7 +924,9 @@ connectFredorchHandshakeImpl(
             std::lock_guard l(self->m_mtx);
             impl->device = nullptr;
             impl->txCharacteristic = nullptr;
+            impl->rxCharacteristic = nullptr;
             impl->fredorchNotifyToken = winrt::event_token{};
+            impl->gattSession = nullptr;
         }
         if (!ok && !reason.isEmpty())
         {
@@ -883,27 +951,11 @@ connectFredorchHandshakeImpl(
         impl->device = device;
         qDebug().noquote() << "Fredorch handshake: device link OK";
 
-        // 1b. REQUEST LOW-LATENCY CONNECTION PARAMETERS (best-effort).
-        //     Same rationale as connectHandshakeImpl: ThroughputOptimized
-        //     asks Windows to queue LL_Exchange_Connection_Parameters_Request
-        //     with a 7.5-15ms interval + 0 slave latency, which is the
-        //     primary lever for reducing the 13-100ms write jitter.
-        try
-        {
-            const auto request = device.RequestPreferredConnectionParameters(
-                BluetoothLEPreferredConnectionParameters::ThroughputOptimized());
-            const auto status = request.Status();
-            qDebug().noquote()
-                << "Fredorch handshake: ThroughputOptimized — status:"
-                << (int)status
-                << "(0=Success, 1=DeviceNotAvailable, 2=AccessDenied, 3=Unspecified)";
-        }
-        catch (const winrt::hresult_error& ex)
-        {
-            qWarning().noquote()
-                << "Fredorch handshake: RequestPreferredConnectionParameters threw:"
-                << QString::fromWCharArray(ex.message().c_str());
-        }
+        // 1b. Low-latency connection parameters (ThroughputOptimized) and the
+        // ConnectionParametersChanged subscription are requested at the END
+        // of the handshake — right after FromBluetoothAddressAsync the link
+        // is not up yet and the request reliably returned
+        // DeviceNotAvailable (execution.log 2026-12-04 12:47:53).
 
         // 2. Resolve the FFB0 service.
         const auto svcResult = co_await device.GetGattServicesForUuidAsync(FREDORCH_SERVICE_UUID);
@@ -983,8 +1035,41 @@ connectFredorchHandshakeImpl(
                             std::snprintf(hexstr, 3, "%02x", b);
                             hex.append(hexstr);
                         }
+                        // Decode the Modbus payload into a human-readable key so
+                        // the log line can be matched against the corresponding
+                        // "[BLE WRITE] Fredorch: Write ... @0xRRRR" line. The echo
+                        // carries (fn, reg, qty) — for fn 0x10 it is the first 6
+                        // bytes of the original write frame, so reg/qty are
+                        // byte-identical to the TX frame header.
+                        std::string key;
+                        if (bytes.size() >= 6 && bytes[1] == 0x10)
+                        {
+                            const uint16_t reg = (static_cast<uint16_t>(bytes[2]) << 8) | bytes[3];
+                            const uint16_t qty = (static_cast<uint16_t>(bytes[4]) << 8) | bytes[5];
+                            char keyBuf[48];
+                            std::snprintf(keyBuf, sizeof(keyBuf),
+                                " (echo of Write qty=%u regs @0x%04X)", qty, reg);
+                            key = keyBuf;
+                        }
+                        else if (bytes.size() >= 8 && bytes[1] == 0x06)
+                        {
+                            const uint16_t reg = (static_cast<uint16_t>(bytes[2]) << 8) | bytes[3];
+                            const uint16_t val = (static_cast<uint16_t>(bytes[4]) << 8) | bytes[5];
+                            char keyBuf[48];
+                            std::snprintf(keyBuf, sizeof(keyBuf),
+                                " (echo of Write reg @0x%04X = %u)", reg, val);
+                            key = keyBuf;
+                        }
+                        else if (bytes.size() >= 3 && bytes[1] == 0x03)
+                        {
+                            char keyBuf[24];
+                            std::snprintf(keyBuf, sizeof(keyBuf),
+                                " (read reply, %u regs)", bytes[2] / 2);
+                            key = keyBuf;
+                        }
                         qDebug().noquote()
-                            << "Fredorch FFB2 notify:" << QString::fromStdString(hex);
+                            << "Fredorch FFB2 notify:"
+                            << QString::fromStdString(hex + key);
                         // Forward the raw payload to the registered callback
                         // (e.g. FredorchF21sController::readPlayState).
                         std::function<void(const uint8_t*, size_t)> cb;
@@ -1014,6 +1099,126 @@ connectFredorchHandshakeImpl(
                         qWarning() << "Fredorch FFB2 notify: unknown exception";
                     }
                 });
+
+                // Explicit CCCD activation. On the YXLinksSPP F21S bridge,
+                // registering the ValueChanged delegate alone does NOT issue
+                // an ATT Write to descriptor 0x2902 — the chip stays unaware
+                // that the host is subscribed and emits no notifications.
+                // Inspect CharacteristicProperties and write the matching
+                // CCCD value (Notify 0x10 or Indicate 0x20) explicitly.
+                const auto props = rxChar.CharacteristicProperties();
+                const unsigned long propsVal = static_cast<unsigned long>(props);
+                const bool hasNotify = (propsVal & 0x0010) != 0;
+                const bool hasIndicate = (propsVal & 0x0020) != 0;
+                qDebug().noquote() << "Fredorch handshake: FFB2 properties:"
+                                   << propsVal
+                                   << "| Notify:" << (hasNotify ? "yes" : "no")
+                                   << "| Indicate:" << (hasIndicate ? "yes" : "no");
+
+                GattClientCharacteristicConfigurationDescriptorValue cccdValue =
+                    GattClientCharacteristicConfigurationDescriptorValue::None;
+                if (hasNotify)
+                {
+                    cccdValue = GattClientCharacteristicConfigurationDescriptorValue::Notify;
+                }
+                else if (hasIndicate)
+                {
+                    cccdValue = GattClientCharacteristicConfigurationDescriptorValue::Indicate;
+                }
+
+                if (cccdValue != GattClientCharacteristicConfigurationDescriptorValue::None)
+                {
+                    try
+                    {
+                        const auto cccdStatus = co_await
+                            rxChar.WriteClientCharacteristicConfigurationDescriptorAsync(cccdValue);
+                        qDebug().noquote() << "Fredorch handshake: CCCD write OK (status:"
+                                           << (int)cccdStatus
+                                           << ", value:" << (int)(unsigned long)cccdValue
+                                           << ") — explicit notify activation done";
+                               // Diagnostic: read back the CCCD value to confirm it
+                               // was actually stored by the device firmware.
+                               try
+                               {
+                                   const auto cccdRead = co_await
+                                       rxChar.ReadClientCharacteristicConfigurationDescriptorAsync();
+                                   qDebug().noquote()
+                                       << "Fredorch handshake: CCCD read-back value:"
+                                       << (int)(unsigned long)cccdRead.ClientCharacteristicConfigurationDescriptor()
+                                       << "(status: " << (int)cccdRead.Status()
+                                       << ", expected: " << (int)(unsigned long)cccdValue << ")";
+                               }
+                               catch (const winrt::hresult_error& rEx)
+                               {
+                                   qWarning().noquote()
+                                       << "Fredorch handshake: CCCD read-back failed:"
+                                       << QString::fromWCharArray(rEx.message().c_str());
+                               }
+                               // Diagnostic: attempt a one-shot ReadValueAsync on FFB2
+                               // to check whether the bridge buffers data that can be
+                               // retrieved via read-polling (some YXlinksSPP firmwares
+                               // do not push notify but accept reads).
+                               try
+                               {
+                                   const auto readRes = co_await rxChar.ReadValueAsync();
+                                   if (readRes.Status() == GattCommunicationStatus::Success
+                                       && readRes.Value()
+                                       && readRes.Value().Length() > 0)
+                                   {
+                                       const auto rd = DataReader::FromBuffer(readRes.Value());
+                                       std::string diagHex;
+                                       while (rd.UnconsumedBufferLength() > 0)
+                                       {
+                                           const unsigned char b = rd.ReadByte();
+                                           char h[3] = { 0, 0, 0 };
+                                           std::snprintf(h, 3, "%02x", b);
+                                           diagHex.append(h);
+                                       }
+                                       qDebug().noquote()
+                                           << "Fredorch handshake: FFB2 initial ReadValue ("
+                                           << (int)readRes.Value().Length() << " bytes):"
+                                           << QString::fromStdString(diagHex);
+                                   }
+                                   else
+                                   {
+                                       qDebug().noquote()
+                                           << "Fredorch handshake: FFB2 initial ReadValue: empty or not readable"
+                                           << "(status: " << (int)readRes.Status() << ")";
+                                   }
+                               }
+                               catch (const winrt::hresult_error& rvEx)
+                               {
+                                   qDebug().noquote()
+                                       << "Fredorch handshake: FFB2 ReadValueAsync not supported:"
+                                       << QString::fromWCharArray(rvEx.message().c_str());
+                               }
+                               // Settle: give the bridge chip 60 ms to process the
+                               // CCCD write and arm its internal notify path before
+                               // the first Modbus frame is dispatched.
+                               std::this_thread::sleep_for(std::chrono::milliseconds(60));
+                    }
+                    catch (const winrt::hresult_error& cccdEx)
+                    {
+                        // Some firmwares expose no writable CCCD (notify is
+                        // implicitly armed by ValueChanged). Non-fatal.
+                        qWarning().noquote()
+                            << "Fredorch handshake: CCCD write failed:"
+                            << QString::fromWCharArray(cccdEx.message().c_str())
+                            << "(may be OK if notify is implicit)";
+                    }
+                }
+                else
+                {
+                    qWarning().noquote()
+                        << "Fredorch handshake: FFB2 has neither Notify nor "
+                           "Indicate property — explicit CCCD write skipped";
+                }
+                // CRITICAL: store the Rx characteristic in impl to keep the
+                // COM object (and its ValueChanged subscription) alive for the
+                // entire connection lifetime. Without this, the coroutine's
+                // local `rxChar` is destroyed at co_return and notifications
+                // silently stop.
+                impl->rxCharacteristic = rxChar;
                 qDebug().noquote() << "Fredorch handshake: FFB2 notify subscribed";
             }
             else
@@ -1037,6 +1242,42 @@ connectFredorchHandshakeImpl(
             impl->txCharacteristic = txChar;
             self->m_protocolMode = DeviceProtocolMode::FredorchF21S;
         }
+
+        // 4a. Open an explicit GATT session with MaintainConnection(true).
+        // A subscription-only GATT link is treated by Windows as a
+        // background/on-demand connection and may block
+        // RequestPreferredConnectionParameters with DeviceNotAvailable;
+        // an explicit session promotes the link to an active one at the
+        // driver level. The session object MUST be kept alive in impl for
+        // the whole BLE link (same strong-COM-ref rule as rxCharacteristic).
+        try
+        {
+            auto session = co_await winrt::Windows::Devices::Bluetooth::GenericAttributeProfile::GattSession::
+                FromDeviceIdAsync(device.BluetoothDeviceId());
+            if (session)
+            {
+                session.MaintainConnection(true);
+                impl->gattSession = session;
+                qDebug().noquote() << "Fredorch handshake: GattSession active"
+                    << "(MaintainConnection=true, MaxPduSize:"
+                    << session.MaxPduSize() << ")";
+            }
+        }
+        catch (const winrt::hresult_error& ex)
+        {
+            qWarning().noquote() << "Fredorch handshake: GattSession::FromDeviceIdAsync failed:"
+                << QString::fromWCharArray(ex.message().c_str());
+        }
+
+        // 4b. Request low-latency connection parameters NOW — the GATT link
+        // is fully established (FFB2 armed, CCCD written + 60ms settle), so
+        // the request no longer comes back DeviceNotAvailable. Retries up
+        // to 3x, non-fatal either way. This is the main lever for cutting
+        // the ~180ms FFB2 notify echo latency (default Windows intervals
+        // are 30-50ms and widen on idle).
+        requestThroughputOptimized(device, "Fredorch handshake");
+        subscribeConnectionParametersChanged(device, impl, "Fredorch handshake");
+
         self->setLastError(QString()); // clear any prior diagnostic
         complete(true);
         qDebug().noquote() << "Fredorch handshake: SUCCESS — TX pipeline ready";
@@ -1084,7 +1325,9 @@ bool WinRtBleManager::connectToFredorch(uint64_t address, int timeout_ms)
         std::lock_guard l(m_mtx);
         pimpl->device = nullptr;
         pimpl->txCharacteristic = nullptr;
+        pimpl->rxCharacteristic = nullptr;
         pimpl->fredorchNotifyToken = winrt::event_token{};
+        pimpl->gattSession = nullptr;
         pimpl->pendingWrite = nullptr;
         m_protocolMode = DeviceProtocolMode::Unknown;
     }
@@ -1442,39 +1685,67 @@ int WinRtBleManager::inFlightWriteCount() const
 }
 
 // ---------------------------------------------------------------------------
-// sendRawFrameQueued — fire-and-forget raw-frame write WITHOUT LATEST-WINS
-//   cancel. Intended for framed protocols (Fredorch Modbus) where a logical
-//   command is a SEQUENCE of frames (Play OFF + Step + Play ON) and a cancel
-//   would eat the previous frame of the sequence.
-//
-//   Each WriteValueWithoutResponse op is stored in the pimpl ring buffer
-//   (strong ref, max 8) so the runtime keeps it alive until the driver
-//   completes it. The Windows BLE stack queues the writes and flushes them
-//   at the next connection event, so a 3-frame sequence lands in one
-//   ~15-30ms radio interval instead of 3 separate ones.
+// queuedWriteFailureCount / resetQueuedWriteFailureCount — delivery
+// verification helpers for the Fredorch init sequence.
 // ---------------------------------------------------------------------------
-bool WinRtBleManager::sendRawFrameQueued(const std::vector<uint8_t>& frame)
+int WinRtBleManager::queuedWriteFailureCount() const
 {
-    if (!m_connected.load(std::memory_order_acquire))
+    return pimpl->queuedWriteFailures.load(std::memory_order_acquire);
+}
+
+int WinRtBleManager::queuedWriteHardFailureCount() const
+{
+    return pimpl->queuedWriteHardFailures.load(std::memory_order_acquire);
+}
+
+void WinRtBleManager::resetQueuedWriteFailureCount()
+{
+    pimpl->queuedWriteFailures.store(0, std::memory_order_release);
+    pimpl->queuedWriteHardFailures.store(0, std::memory_order_release);
+}
+
+// ---------------------------------------------------------------------------
+// startNextQueuedWriteLocked — dispatches the head of the strict sequential
+//   write queue (sendRawFrameQueued). Called (a) from sendRawFrameQueued()
+//   when nothing is in flight, and (b) from the Completed callback of the
+//   previous op — so exactly ONE WriteValueWithoutResponse is in flight at
+//   any moment and the next frame is only dispatched after the previous op
+//   has fully completed (WinRT reports AsyncStatus::Completed instead of
+//   the benign-but-noisy Canceled quirk of overlapping writes).
+//
+//   MUST be called with m_mtx held.
+// ---------------------------------------------------------------------------
+bool WinRtBleManager::startNextQueuedWriteLocked()
+{
+    if (pimpl->queuedDispatchPending)
     {
-        return false;
+        // A dispatch is already scheduled/running — re-entrancy guard.
+        return true;
     }
-    if (frame.empty())
+    if (pimpl->queuedInFlight)
     {
+        // The previous op has not reported completion yet — the Completed
+        // callback will chain the next frame.
+        return true;
+    }
+    if (pimpl->queuedFrames.empty())
+    {
+        return true;
+    }
+
+    // Snapshot TX characteristic (guarded by m_mtx, which is held).
+    GattCharacteristic tx = pimpl->txCharacteristic;
+    if (!tx)
+    {
+        // Not bound (e.g. disconnect in progress) — drop the whole queue:
+        // the link is going away, so queued frames would be lost anyway.
+        pimpl->queuedFrames.clear();
+        qWarning() << "startNextQueuedWriteLocked: TX characteristic not bound — queue cleared";
         return false;
     }
 
-    // Snapshot TX characteristic under the lock.
-    GattCharacteristic tx{ nullptr };
-    {
-        std::lock_guard l(m_mtx);
-        tx = pimpl->txCharacteristic;
-    }
-    if (!tx)
-    {
-        qWarning() << "sendRawFrameQueued: TX characteristic not bound — frame dropped";
-        return false;
-    }
+    std::vector<uint8_t> frame = std::move(pimpl->queuedFrames.front());
+    pimpl->queuedFrames.pop_front();
 
     DataWriter writer;
     for (const auto b : frame)
@@ -1483,32 +1754,20 @@ bool WinRtBleManager::sendRawFrameQueued(const std::vector<uint8_t>& frame)
     }
     auto buffer = writer.DetachBuffer();
 
-    {
-        std::lock_guard l(m_mtx);
-        pimpl->inFlightWrites.fetch_add(1, std::memory_order_release);
-    }
+    pimpl->inFlightWrites.fetch_add(1, std::memory_order_release);
+    pimpl->queuedDispatchPending = true;
 
     try
     {
         auto* selfRaw = this;
         auto asyncOp = tx.WriteValueAsync(buffer, GattWriteOption::WriteWithoutResponse);
-        {
-            std::lock_guard l(m_mtx);
-            // Rotate the ring: the slot we overwrite holds an op that is
-            // almost certainly completed (its Completed delegate has already
-            // decremented inFlightWrites); overwriting releases the last
-            // strong ref, which is safe.
-            pimpl->queuedWrites[pimpl->queuedWriteIndex] = asyncOp;
-            pimpl->queuedWriteIndex = (pimpl->queuedWriteIndex + 1)
-                % WinRtBleManager::Impl::kQueuedWritesDepth;
-        }
-        asyncOp.Completed([selfRaw](
+        pimpl->queuedInFlight = std::move(asyncOp);
+        auto* self = selfRaw;
+        pimpl->queuedInFlight.Completed([self](
             winrt::Windows::Foundation::IAsyncOperation<
                 winrt::Windows::Devices::Bluetooth::GenericAttributeProfile::GattCommunicationStatus> const& op,
             winrt::Windows::Foundation::AsyncStatus status)
         {
-            auto* selfNC = const_cast<WinRtBleManager*>(selfRaw);
-            selfNC->pimpl->inFlightWrites.fetch_sub(1, std::memory_order_release);
             const int intStatus = (int)status;
             int gstat = -1;
             if (intStatus == 0)
@@ -1521,10 +1780,47 @@ bool WinRtBleManager::sendRawFrameQueued(const std::vector<uint8_t>& frame)
             if (!fullyOk)
             {
                 const char* an = (intStatus >= 0 && intStatus < 4) ? kAsyncName[intStatus] : "Unknown";
-                qWarning().noquote()
-                    << "sendRawFrameQueued: write NOT OK — AsyncStatus:" << intStatus << "(" << an << ")"
-                    << "  GattStatus:"
-                    << (intStatus == 0 ? QString::number(gstat) : QString("n/a (op not Completed)"));
+                if (intStatus == 1)
+                {
+                    // With the strict sequential queue this should be rare
+                    // (it can only appear if disconnect cancels the op).
+                    // Keep it at debug level, throttled.
+                    static std::atomic<int> s_canceledCount { 0 };
+                    const int n = s_canceledCount.fetch_add(1, std::memory_order_relaxed) + 1;
+                    if (n == 1 || n % 200 == 0)
+                    {
+                        qDebug().noquote()
+                            << "sendRawFrameQueued: AsyncStatus:" << intStatus << "(" << an << ")"
+                            << "(total so far: " << n << ")";
+                    }
+                }
+                else
+                {
+                    qWarning().noquote()
+                        << "sendRawFrameQueued: write NOT OK — AsyncStatus:" << intStatus << "(" << an << ")"
+                        << "  GattStatus:"
+                        << (intStatus == 0 ? QString::number(gstat) : QString("n/a (op not Completed)"));
+                }
+                // Count the failure so callers that verify delivery
+                // (FredorchF21sController init sequence) can detect a
+                // lost frame even though the frame was "queued OK".
+                // HARD = Error status or a real Gatt error; Canceled is
+                // tracked in the (soft) counter only, because on
+                // WriteWithoutResponse it frequently appears right after
+                // a cold connect even though the payload reached the radio.
+                self->pimpl->queuedWriteFailures.fetch_add(1, std::memory_order_release);
+                if (intStatus == 2 || (intStatus == 0 && gstat != 0))
+                {
+                    self->pimpl->queuedWriteHardFailures.fetch_add(1, std::memory_order_release);
+                }
+            }
+            {
+                std::lock_guard l(self->m_mtx);
+                self->pimpl->inFlightWrites.fetch_sub(1, std::memory_order_release);
+                // Release the in-flight op ref and chain the next frame.
+                self->pimpl->queuedInFlight = nullptr;
+                self->pimpl->queuedDispatchPending = false;
+                self->startNextQueuedWriteLocked();
             }
         });
         return true;
@@ -1532,18 +1828,59 @@ bool WinRtBleManager::sendRawFrameQueued(const std::vector<uint8_t>& frame)
     catch (const winrt::hresult_error& ex)
     {
         pimpl->inFlightWrites.fetch_sub(1, std::memory_order_release);
+        pimpl->queuedDispatchPending = false;
         const wchar_t* msg = ex.message().c_str();
-        qWarning() << "sendRawFrameQueued: WinRT exception:"
+        qWarning() << "startNextQueuedWriteLocked: WinRT exception:"
                    << (msg && *msg ? QString::fromWCharArray(msg).toStdString()
                                    : std::string("unknown"));
+        // Keep the remaining frames in the queue — the next call will retry.
         return false;
     }
     catch (const std::exception& ex)
     {
         pimpl->inFlightWrites.fetch_sub(1, std::memory_order_release);
-        qWarning() << "sendRawFrameQueued: C++ exception:" << ex.what();
+        pimpl->queuedDispatchPending = false;
+        qWarning() << "startNextQueuedWriteLocked: C++ exception:" << ex.what();
         return false;
     }
+}
+
+// ---------------------------------------------------------------------------
+// sendRawFrameQueued — strict SEQUENTIAL queue (NO LATEST-WINS cancel).
+//   Intended for framed protocols (Fredorch Modbus) where a logical command
+//   is a SEQUENCE of frames (Play OFF + Step + Play ON) and a cancel would
+//   eat the previous frame of the sequence.
+//
+//   Frames are pushed into a FIFO (max kQueuedWritesDepth) and dispatched
+//   one at a time: the next WriteValueWithoutResponse starts ONLY from the
+//   previous op's Completed callback. This gives every frame natural
+//   driver-completion pacing and avoids the overlapping-writes "Canceled"
+//   quirk. Fire-and-forget: returns true when the frame is accepted.
+// ---------------------------------------------------------------------------
+bool WinRtBleManager::sendRawFrameQueued(const std::vector<uint8_t>& frame)
+{
+    if (!m_connected.load(std::memory_order_acquire))
+    {
+        return false;
+    }
+    if (frame.empty())
+    {
+        return false;
+    }
+
+    std::lock_guard l(m_mtx);
+    if (pimpl->queuedFrames.size() >= static_cast<size_t>(WinRtBleManager::Impl::kQueuedWritesDepth))
+    {
+        static std::atomic<int> s_dropCount { 0 };
+        const int n = s_dropCount.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n == 1 || n % 100 == 0)
+        {
+            qWarning() << "sendRawFrameQueued: queue full — frame dropped (total dropped: " << n << ")";
+        }
+        return false;
+    }
+    pimpl->queuedFrames.push_back(frame);
+    return startNextQueuedWriteLocked();
 }
 
 // ---------------------------------------------------------------------------
@@ -1576,7 +1913,14 @@ bool WinRtBleManager::dispatchRawFrameAndWait(const std::vector<uint8_t>& payloa
     for (const auto b : payload) writer.WriteByte(b);
     auto buffer = writer.DetachBuffer();
 
-    // LATEST-WINS: cancel any pending write
+    // LATEST-WINS: cancel any pending write (blocking AND queued).
+    // The blocking write owns the GATT characteristic exclusively — any
+    // in-flight queued write (from the worker's keep-alive pings or batch
+    // frames) must be cancelled and the queue cleared, otherwise the
+    // cancelled queued op's Completed callback will re-enter
+    // startNextQueuedWriteLocked() and dispatch a new WriteValueAsync that
+    // cancels THIS blocking write (observed: "always Canceled" during loop
+    // mode disconnect).
     {
         std::lock_guard l(m_mtx);
         if (pimpl->pendingWrite)
@@ -1585,6 +1929,17 @@ bool WinRtBleManager::dispatchRawFrameAndWait(const std::vector<uint8_t>& payloa
             catch (const winrt::hresult_error&) {}
             pimpl->pendingWrite = nullptr;
         }
+        // Cancel the in-flight queued write and clear the queue so that the
+        // Completed callback of the cancelled op sees an empty queue and
+        // does NOT chain a new WriteValueAsync on the same characteristic.
+        if (pimpl->queuedInFlight)
+        {
+            try { pimpl->queuedInFlight.Cancel(); }
+            catch (const winrt::hresult_error&) {}
+            pimpl->queuedInFlight = nullptr;
+        }
+        pimpl->queuedDispatchPending = false;
+        pimpl->queuedFrames.clear();
         pimpl->inFlightWrites.fetch_add(1, std::memory_order_release);
     }
 
@@ -1872,27 +2227,46 @@ void WinRtBleManager::disconnectDevice()
         pimpl->drainDurationMs = 0;
     }
 
+    // The link is going away: cancel-driven failures during this drain
+    // must not be attributed to a future session. Reset the delivery
+    // verification counters (a fresh connect resets them again anyway).
+    pimpl->queuedWriteFailures.store(0, std::memory_order_release);
+    pimpl->queuedWriteHardFailures.store(0, std::memory_order_release);
+
     if (wasConnected)
     {
         const auto t0 = std::chrono::steady_clock::now();
         const auto deadline = t0 + std::chrono::milliseconds(800);
 
-        // 2. Explicitly CANCEL the most-pending write. Without this, a
+        // 2. Explicitly CANCEL any pending write (LATEST-WINS pendingWrite
+        // AND the strict-sequential queued in-flight op). Without this, a
         // stalled write whose Completed delegate has not yet fired on this
         // thread would keep inFlightWrites > 0 forever, and the drain loop
         // below would time out (the infamous "still in flight after 500ms
-        // drain — abandoning" log line).
+        // drain — abandoning" log line). The remaining queued frames are
+        // dropped: the link is going away, so they would be lost anyway.
         {
             winrt::Windows::Foundation::IAsyncOperation<
             winrt::Windows::Devices::Bluetooth::GenericAttributeProfile::GattCommunicationStatus> pending;
+            winrt::Windows::Foundation::IAsyncOperation<
+            winrt::Windows::Devices::Bluetooth::GenericAttributeProfile::GattCommunicationStatus> queued;
             {
                 std::lock_guard l(m_mtx);
                 pending = pimpl->pendingWrite;
                 pimpl->pendingWrite = nullptr;
+                queued = pimpl->queuedInFlight;
+                pimpl->queuedInFlight = nullptr;
+                pimpl->queuedFrames.clear();
             }
             if (pending)
             {
                 try { pending.Cancel(); }
+                catch (const winrt::hresult_error&) { /* already finished */ }
+                ++pimpl->pendingCancelledDuringDrain;
+            }
+            if (queued)
+            {
+                try { queued.Cancel(); }
                 catch (const winrt::hresult_error&) { /* already finished */ }
                 ++pimpl->pendingCancelledDuringDrain;
             }
@@ -1954,6 +2328,8 @@ void WinRtBleManager::disconnectDevice()
         // Windows to close the physical BLE link, freeing it for Intiface.
         {
             std::lock_guard l(m_mtx);
+            pimpl->gattSession = nullptr; // drop the active session first so the driver
+                                          // sees the session end before the device ref
             pimpl->device = nullptr;
         }
 

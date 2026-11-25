@@ -42,6 +42,7 @@ set(PROJECT_SOURCES
         WinRtBleManager.h
         FredorchF21sController.cpp
         FredorchF21sController.h
+        FredorchSplinePlanner.h
    3rdParty/OpenCVDeviceEnumerator/DeviceEnumerator.cpp
 		3rdParty/OpenCVDeviceEnumerator/DeviceEnumerator.h
         .editorconfig
