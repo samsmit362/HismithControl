@@ -38,6 +38,7 @@
 #include <QCoreApplication>
 #include <QEventLoop>
 #include <QTimer>
+#include <QThread>
 
 #include <winrt/base.h>
 #include <winrt/Windows.Foundation.h>
@@ -1069,7 +1070,11 @@ connectFredorchHandshakeImpl(
                         }
                         qDebug().noquote()
                             << "Fredorch FFB2 notify:"
-                            << QString::fromStdString(hex + key);
+                            << QString::fromStdString(hex + key)
+                            << "| tid=0x"
+                            << QString::number(
+                                   reinterpret_cast<quintptr>(
+                                       QThread::currentThreadId()), 16);
                         // Forward the raw payload to the registered callback
                         // (e.g. FredorchF21sController::readPlayState).
                         std::function<void(const uint8_t*, size_t)> cb;

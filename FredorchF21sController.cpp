@@ -1873,6 +1873,101 @@ bool FredorchF21sController::readRegister(uint16_t regAddr,
 }
 
 // ---------------------------------------------------------------------------
+// waitForBleNotifications — multi-read stability probe that ensures the FFB2
+// notification pipeline is STABLY active before proceeding with move / play
+// commands.
+//
+// Root cause: after a BLE warm-reconnect (disconnect → reconnect), the
+// YXlinksSPP bridge's notification delivery pipeline enters a REPEATING
+// silence/burst cycle lasting ~18 s total (two consecutive silent windows of
+// ~10 s and ~7 s, separated by a short burst of accumulated notifications).
+// A single probe read can "succeed" by matching a stale notification from a
+// burst, yet the pipeline immediately re-enters its next silent window.
+//
+// Fix: send multiple Modbus fn 0x03 probe reads of register 0x0069 (Play
+// State) at 1 s intervals. Each probe must respond in < 500 ms (a burst
+// response is fast but the NEXT probe 1 s later will time out during the
+// next silence window, resetting the counter). Only when 3 CONSECUTIVE probes
+// all respond quickly do we declare the pipeline stable.
+//
+// Total timeout: 25 s (covers the ~18 s unstable period + margin).
+// ---------------------------------------------------------------------------
+bool FredorchF21sController::waitForBleNotifications(int timeoutMs)
+{
+    if (!m_bleManager || !m_bleManager->isConnected())
+    {
+        qWarning().noquote() << "[BLE PROBE] waitForBleNotifications: not connected";
+        return false;
+    }
+
+    constexpr int kRequiredConsecutive = 3;   // fast reads needed in a row
+    constexpr int kFastThresholdMs = 500;     // response must be this fast
+    constexpr int kProbeTimeoutMs = 5000;     // per-probe read timeout
+    constexpr int kProbeIntervalMs = 1000;    // gap between probes
+
+    const auto tStart = std::chrono::steady_clock::now();
+    int consecutive = 0;
+    int probeCount = 0;
+
+    qDebug().noquote() << "[BLE PROBE] waitForBleNotifications: stability probe starting"
+                       << "(timeout=" << timeoutMs << "ms, need"
+                       << kRequiredConsecutive << "consecutive fast reads)";
+
+    while (true)
+    {
+        const auto now = std::chrono::steady_clock::now();
+        const auto totalElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        now - tStart).count();
+        if (totalElapsedMs >= timeoutMs)
+        {
+            qWarning().noquote() << "[BLE PROBE] waitForBleNotifications: TIMEOUT after"
+                                 << totalElapsedMs << "ms (" << probeCount << " probes, "
+                                 << consecutive << "consecutive)."
+                                 << " Last error: " << lastError().toStdString();
+            return false;
+        }
+
+        // Short inter-probe gap (skipped before the very first probe).
+        if (probeCount > 0)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(kProbeIntervalMs));
+        }
+
+        // Send the probe read and time it.
+        const auto tProbe = std::chrono::steady_clock::now();
+        uint16_t val = 0;
+        const bool ok = readRegister(0x0069, &val, kProbeTimeoutMs);
+        const auto probeElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        std::chrono::steady_clock::now() - tProbe).count();
+        ++probeCount;
+
+        if (ok && probeElapsedMs < kFastThresholdMs)
+        {
+            ++consecutive;
+            qDebug().noquote() << "[BLE PROBE] probe #" << probeCount
+                               << "OK in" << probeElapsedMs << "ms (val=" << val
+                               << ") | consecutive=" << consecutive << "/" << kRequiredConsecutive;
+
+            if (consecutive >= kRequiredConsecutive)
+            {
+                const auto totalMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                         std::chrono::steady_clock::now() - tStart).count();
+                qDebug().noquote() << "[BLE PROBE] waitForBleNotifications: pipeline STABLE"
+                                   << "(total" << totalMs << "ms)";
+                return true;
+            }
+        }
+        else
+        {
+            qDebug().noquote() << "[BLE PROBE] probe #" << probeCount
+                               << (ok ? "slow" : "TIMEOUT") << "in" << probeElapsedMs
+                               << "ms — resetting counter (was " << consecutive << ")";
+            consecutive = 0;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // readRegisters — generic blocking Modbus fn 0x03 read of `count`
 // consecutive holding registers starting at `regAddr`.
 //

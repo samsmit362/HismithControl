@@ -12,6 +12,8 @@
 #define HOTKEY_USE_MODIFY_FUNSCRIPT_FUNCTIONS_ID      4
 #define FUNSCRIPT_TIME_SHIFT_UP_ID                    5
 #define FUNSCRIPT_TIME_SHIFT_DOWN_ID                  6
+#define MAX_DEVICE_POS_UP_ID                          7
+#define MAX_DEVICE_POS_DOWN_ID                        8
 
 //---------------------------------------------------------------
 
@@ -224,11 +226,26 @@ void MainWindow::RegisterHotKeys()
         get_key_mod(g_hotkey_funscript_time_shift_down) | MOD_NOREPEAT,
         get_key(g_hotkey_funscript_time_shift_down));
 
+    RegisterHotKey(
+        (HWND)this->window()->winId(),
+        MAX_DEVICE_POS_UP_ID,
+        get_key_mod(g_hotkey_max_device_pos_up) | MOD_NOREPEAT,
+        get_key(g_hotkey_max_device_pos_up));
+
+    RegisterHotKey(
+        (HWND)this->window()->winId(),
+        MAX_DEVICE_POS_DOWN_ID,
+        get_key_mod(g_hotkey_max_device_pos_down) | MOD_NOREPEAT,
+        get_key(g_hotkey_max_device_pos_down));
+
     stopStartAction->setText(tr("Stop Run\t") + g_hotkey_stop);
     pauseStartAction->setText(tr("Pause Run\t") + g_hotkey_pause);
     resumeStartAction->setText(tr("Resume Run\t") + g_hotkey_resume);
     funscriptTimeShiftUpStartAction->setText(tr("Funscript Time Shift Up\t") + g_hotkey_funscript_time_shift_up);
     funscriptTimeShiftDownStartAction->setText(tr("Funscript Time Shift Down\t") + g_hotkey_funscript_time_shift_down);
+
+    maxDevicePosUpStartAction->setText(tr("Max Device Pos Up\t") + g_hotkey_max_device_pos_up);
+    maxDevicePosDownStartAction->setText(tr("Max Device Pos Down\t") + g_hotkey_max_device_pos_down);
 
     useModifyFunscriptFunctionsAction->setText(tr("Change Use Modify Funscript Functions\t") + g_hotkey_use_modify_funscript_functions);
 }
@@ -306,6 +323,14 @@ MainWindow::MainWindow(QWidget *parent)
     funscriptTimeShiftDownStartAction = new QAction(tr("Funscript Time Shift Down"), this);
     connect(funscriptTimeShiftDownStartAction, &QAction::triggered, this, &MainWindow::handleFunscriptTimeShiftDownStart);
     trayIconMenu->addAction(funscriptTimeShiftDownStartAction);
+
+    maxDevicePosUpStartAction = new QAction(tr("Max Device Pos Up"), this);
+    connect(maxDevicePosUpStartAction, &QAction::triggered, this, &MainWindow::handleMaxDevicePosUpStart);
+    trayIconMenu->addAction(maxDevicePosUpStartAction);
+
+    maxDevicePosDownStartAction = new QAction(tr("Max Device Pos Down"), this);
+    connect(maxDevicePosDownStartAction, &QAction::triggered, this, &MainWindow::handleMaxDevicePosDownStart);
+    trayIconMenu->addAction(maxDevicePosDownStartAction);
 
     useModifyFunscriptFunctionsAction = new QAction(tr("Change Use Modify Funscript Functions"), this);
     connect(useModifyFunscriptFunctionsAction, &QAction::triggered, this, &MainWindow::handleUseModifyFunscriptFunctions);
@@ -827,6 +852,16 @@ bool MainWindow::fredorch_readSlot(int slotIndex,
     return m_fredorch->readSlot(slotIndex, valuesOut, timeoutMs);
 }
 
+bool MainWindow::fredorch_waitForBleNotifications(int timeoutMs)
+{
+    if (!m_fredorch)
+    {
+        qWarning().noquote() << "[BLE PROBE] fredorch_waitForBleNotifications: m_fredorch is null";
+        return false;
+    }
+    return m_fredorch->waitForBleNotifications(timeoutMs);
+}
+
 bool MainWindow::fredorch_startLoopRange(int posA, int posB, int speed)
 {
     if (!m_fredorch)
@@ -892,21 +927,102 @@ void MainWindow::handleCheckFunscript()
             funscript = QDir::toNativeSeparators(info.path() + "/" + info.completeBaseName() + ".funscript");
         }
 
-        speeds_data all_speeds_data;
-        get_speed_statistics_data(all_speeds_data);
+        QString currentTabName = ui->tabWidgetForDeviceTypes->tabText(ui->tabWidgetForDeviceTypes->currentIndex());
 
-        if (get_parsed_funscript_data(funscript, funscript_data_maped_full, all_speeds_data, &result_details))
+        if (currentTabName == "Hismith")
         {
-            if (result_details.size() > 0)
+            speeds_data all_speeds_data;
+            get_speed_statistics_data(all_speeds_data);
+
+            if (get_parsed_funscript_data(funscript, funscript_data_maped_full, all_speeds_data, &result_details))
             {
-                result_details = QString("File path: ") + funscript + "\n----------\n" + result_details + "\n----------\n";
+                if (result_details.size() > 0)
+                {
+                    result_details = QString("File path: ") + funscript + "\n----------\n" + result_details + "\n----------\n";
+                }
+                else
+                {
+                    result_details = QString("File path: ") + funscript + "\n----------\nHismith funscript loaded successfully\n----------\n";
+                }
+
+                QMessageBox msgBox;
+                msgBox.setWindowTitle("Hismith Funscript Check");
+                msgBox.setText(result_details);
+                msgBox.exec();
+            }
+        }
+        else
+        {
+            QString result_details;
+            fredorch_data fd;
+            bool res = get_fredorch_statistics_data(fd);
+
+            if (!res)
+            {
+                result_details += QString("get_fredorch_statistics_data(...) failed\n");
             }
             else
             {
-                result_details = QString("File path: ") + funscript + "\n----------\nLoaded successfully without changes\n----------\n";
+                fredorch_funscript_data ffd;
+                if (get_fredorch_funscript_data(funscript, ffd))
+                {
+                    std::vector<fredorch_splined_data> splined_data;
+                    for (int id = 0; id < static_cast<int>(ffd.strokes_info.size()); ++id)
+                    {
+                        QString error_details;
+                        std::vector<fredorch_splined_data> result;
+                        bool genOk;
+
+                        genOk = generate_fredorch_splined_funscript(ffd, ffd.strokes_info[id].stroke_begin_id,
+                            ffd.funscript_data[ffd.strokes_info[id].stroke_begin_id].first,
+                            -1,
+                            ffd.strokes_info[id].stroke_end_id,
+                            fd, g_max_device_pos, 1, g_max_segments, g_max_segments_between_plateaus,
+                            g_min_move_duration_near_plateau_planned_ms, g_min_plateau_planned_ms, g_min_stroke_duration_planned_ms,
+                            g_max_hold_zone_epsilon, g_min_segment_duration_forward_ms, g_min_segment_duration_backward_ms, result, &error_details);
+
+                        if (genOk)
+                        {
+                            splined_data.append_range(result);
+                        }
+                        else
+                        {
+                            result_details += "----------\n" + error_details + "----------\n";
+                        }
+
+                        res = res && genOk;
+                    }
+
+                    if (res)
+                    {
+                        save_splined_funscript(g_root_dir + "\\res_data\\" + info.completeBaseName() + ".splined.funscript", splined_data,
+                            				ffd.funscript_data[0].first,
+                                            FredorchSplinePlanner::devPosForSecond(fd.positions_data, ffd.funscript_data[0].second, g_max_device_pos),
+                            				fd);
+                        save_splined_data_csv(g_root_dir + "\\res_data\\" + info.completeBaseName() + ".splined_data.csv", splined_data);
+                    }
+                    else
+                    {
+                        result_details = QString("generate_fredorch_splined_funscript(...) failed\n") + result_details;
+                    }
+                }
+                else
+                {
+                    result_details += QString("get_fredorch_funscript_data(...) failed\n");
+                }
+            }
+
+            if (result_details.size() > 0)
+            {
+                result_details = QString("File path: ") + funscript + "\n----------\n" + result_details + "----------\n";
+            }
+            else
+            {
+                result_details = QString("File path: ") + funscript + "\n----------\nFredorch F21S funscript loaded successfully\n----------\n";
             }
 
             QMessageBox msgBox;
+            msgBox.setWindowTitle("Fredorch F21S Funscript Check");
             msgBox.setText(result_details);
             msgBox.exec();
         }
@@ -1029,15 +1145,26 @@ void MainWindow::handleTestFredorchStartProgramMode()
 
 void MainWindow::handleTestFredorchMoveToForward()
 {
-    show_msg("", 0, MessageType::Clean);
+    /*show_msg("", 0, MessageType::Clean);
     show_msg("Test Fredorch Move To Forward", 2000, MessageType::Always);
 
     if (!m_fredorch || !m_fredorch->isConnected())
     {
         error_msg("Test Fredorch Move To Forward: Fredorch is not connected");
         return;
+    }*/
+
+   /* if (!fredorch_startFreeMode())
+    {
+        error_msg("fredorch_startFreeMode failed");
+        return;
     }
 
+    if (!fredorch_moveToInFreeMode({ 50, 100, 150, 100, 50, 0 }, 3000))
+    {
+        error_msg("fredorch_moveToInFreeMode(...) failed");
+        return;
+    }*/
 
     /*[step slot 0:speed1 = 1, pos1 = 10, speed2 = 2, pos2 = 30, repeat = 1; step slot 1: speed1 = 2, pos1 = 40, speed2 = 1, pos2 = 50, repeat = 1; step slot 2: speed1 = 0, pos1 = 0, speed2 = 0, pos2 = 0, repeat = 0; step slot 3: speed1 = 0, pos1 = 0, speed2 = 0, pos2 = 0, repeat = 0; step slot 4: speed1 = 0, pos1 = 0, speed2 = 0, pos2 = 0, repeat = 0; step slot 5: speed1 = 0, pos1 = 0, speed2 = 0, pos2 = 0, repeat = 0; step slot 6: speed1 = 0, pos1 = 0, speed2 = 0, pos2 = 0, repeat = 0; step slot 7: speed1 = 0, pos1 = 0, speed2 = 0, pos2 = 0, repeat = 0; step slot 8: speed1 = 0, pos1 = 0, speed2 = 0, pos2 = 0, repeat = 0; step slot 9: speed1 = 0, pos1 = 0, speed2 = 0, pos2 = 0, repeat = 0]
     [step slot 5:speed1 = 1, pos1 = 40, speed2 = 2, pos2 = 30, repeat = 1; step slot 6: speed1 = 0, pos1 = 10, speed2 = 0, pos2 = 0, repeat = 1]*/
@@ -1051,7 +1178,74 @@ void MainWindow::handleTestFredorchMoveToForward()
     [step slot 5:speed1 = 0, pos1 = 30, speed2 = 0, pos2 = 30, repeat = 1]
     [step slot 6:speed1 = 0, pos1 = 0, speed2 = 0, pos2 = 0, repeat = 0]*/
 
-    static bool first_run = true;
+
+    int cur_idx = ui->Devices->currentIndex();
+    if (cur_idx < 0 || cur_idx >= ui->Devices->count())
+    {
+        error_msg("No BLE device selected in the device list.\nPlease press \"Refresh Devices\" first.");
+        return;
+    }
+
+    uint64_t ble_address = ui->Devices->itemData(cur_idx).toULongLong();
+    if (ble_address == 0)
+    {
+        error_msg("Invalid BLE address stored in the device list.\nPlease press \"Refresh Devices\" first.");
+        return;
+    }
+    // Capture the display label of the selected device (e.g.
+    // "Fredorch F21S (YXlinksSPP)"). It is used for NAME-based matching when the
+    // stored MAC is not seen again in a re-scan after a link loss.
+    const QString ble_device_name = ui->Devices->itemText(cur_idx);
+
+    //-----------------------------------------------------
+    // Connecting to Fredorch F21S
+    // (the controller sends the Program Mode init sequence on connect)
+
+    qDebug().noquote() << QString("run_fredorch_funscript: connect_to_fredorch");
+    if (!connect_to_fredorch(QString::number(ble_address, 16)))
+    {
+        error_msg("Test Connect To Fredorch: failed");
+        return;
+    }
+
+    // BLE notification pipeline stability probe: after a warm-reconnect the
+    // YXlinksSPP bridge's FFB2 notification pipeline enters a repeating
+    // silence/burst cycle lasting ~18 s. Wait for STABLE activity before
+    // sending any move/play commands.
+    if (!fredorch_waitForBleNotifications())
+    {
+        error_msg("BLE notification pipeline probe timed out.\nThe device may not respond to commands.");
+        disconnect_from_fredorch();
+        return;
+    }
+
+    if (!fredorch_moveTo(0, {
+        {30, 7, 0, 7},
+        FredorchF21sController::FREDORCH_EMPTY_SLOT,
+        FredorchF21sController::FREDORCH_EMPTY_SLOT,
+        FredorchF21sController::FREDORCH_EMPTY_SLOT,
+        FredorchF21sController::FREDORCH_EMPTY_SLOT,
+        FredorchF21sController::FREDORCH_EMPTY_SLOT,
+        FredorchF21sController::FREDORCH_EMPTY_SLOT,
+        FredorchF21sController::FREDORCH_EMPTY_SLOT,
+        FredorchF21sController::FREDORCH_EMPTY_SLOT,
+        FredorchF21sController::FREDORCH_EMPTY_SLOT,
+        }))
+    {
+        error_msg("fredorch_moveTo(...) failed");
+        return;
+    }
+
+    fredorch_LoopOff();
+    fredorch_Play();
+
+    //std::this_thread::sleep_for(std::chrono::milliseconds(7000));
+    event_pump_pause(7000);
+    //fredorch_Pause();
+
+    disconnect_from_fredorch();
+
+    /*static bool first_run = true;
 
     if (first_run)
     {
@@ -1072,7 +1266,7 @@ void MainWindow::handleTestFredorchMoveToForward()
         }
         fredorch_LoopOn();
         fredorch_Play();
-        
+
         first_run = false;
     }
     else
@@ -1090,7 +1284,7 @@ void MainWindow::handleTestFredorchMoveToForward()
             error_msg("fredorch_moveTo(...) failed");
         }
         first_run = true;
-    }
+    }*/
 
     // std::this_thread::sleep_for(std::chrono::milliseconds(3000));
 
@@ -1183,6 +1377,27 @@ void MainWindow::handleTestFredorchMoveToBackward()
         return;
     }
 
+    if (!fredorch_moveTo(0, {
+    {30, 7, 0, 7},
+    FredorchF21sController::FREDORCH_EMPTY_SLOT,
+    FredorchF21sController::FREDORCH_EMPTY_SLOT,
+    FredorchF21sController::FREDORCH_EMPTY_SLOT,
+    FredorchF21sController::FREDORCH_EMPTY_SLOT,
+    FredorchF21sController::FREDORCH_EMPTY_SLOT,
+    FredorchF21sController::FREDORCH_EMPTY_SLOT,
+    FredorchF21sController::FREDORCH_EMPTY_SLOT,
+    FredorchF21sController::FREDORCH_EMPTY_SLOT,
+    FredorchF21sController::FREDORCH_EMPTY_SLOT,
+        }))
+    {
+        error_msg("fredorch_moveTo(...) failed");
+        return;
+    }
+
+    fredorch_LoopOff();
+    fredorch_Play();
+
+    /*
     qDebug().noquote() << "handleTestFredorchMoveToBackward: fredorch_LoopOff";
 
     if (!fredorch_LoopOff())
@@ -1198,7 +1413,7 @@ void MainWindow::handleTestFredorchMoveToBackward()
         }))
     {
         error_msg("fredorch_moveTo(...) failed");
-    }
+    }*/
 
     //if (!fredorch_moveTo(3, {
     //FredorchF21sController::FREDORCH_EMPTY_SLOT
@@ -1698,6 +1913,34 @@ void MainWindow::handleFunscriptTimeShiftDownStart()
     }
 }
 
+void MainWindow::handleMaxDevicePosUpStart()
+{
+    if (g_work_in_progress && !g_initial_start)
+    {
+        std::unique_lock lk(g_update_mutex);
+        if (g_max_device_pos < 150)
+        {
+            g_max_device_pos += 10;
+            show_msg(QString("Max Device Pos (Up): %1")
+                .arg(g_max_device_pos), (g_runing_funscript_hismith || g_runing_funscript_fredorch) ? 2000 : 5000, MessageType::Clean);
+        }
+    }
+}
+
+void MainWindow::handleMaxDevicePosDownStart()
+{
+    if (g_work_in_progress && !g_initial_start)
+    {
+        std::unique_lock lk(g_update_mutex);
+        if (g_max_device_pos > 30)
+        {
+            g_max_device_pos -= 10;
+            show_msg(QString("Max Device Pos (Down): %1")
+                .arg(g_max_device_pos), (g_runing_funscript_hismith || g_runing_funscript_fredorch) ? 2000 : 5000, MessageType::Clean);
+        }
+    }
+}
+
 void MainWindow::handleUseModifyFunscriptFunctions()
 {
     if (g_work_in_progress && !g_initial_start)
@@ -1771,6 +2014,14 @@ bool MainWindow::nativeEvent(const QByteArray& eventType, void* message, qintptr
             else if (wp == FUNSCRIPT_TIME_SHIFT_DOWN_ID)
             {
                 handleFunscriptTimeShiftDownStart();
+            }
+            else if (wp == MAX_DEVICE_POS_UP_ID)
+            {
+                handleMaxDevicePosUpStart();
+            }
+            else if (wp == MAX_DEVICE_POS_DOWN_ID)
+            {
+                handleMaxDevicePosDownStart();
             }
         }
 

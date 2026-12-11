@@ -363,6 +363,30 @@ public:
     bool readRegister(uint16_t regAddr, uint16_t* valueOut, int timeoutMs = 500);
 
     // -----------------------------------------------------------------
+    // waitForBleNotifications — multi-read STABILITY probe that ensures the
+    // FFB2 notification pipeline is STABLY active before proceeding with
+    // move / play commands.
+    //
+    // Root cause: after a BLE warm-reconnect (disconnect → reconnect), the
+    // YXlinksSPP bridge's notification delivery pipeline enters a REPEATING
+    // silence/burst cycle lasting ~18 s total (two consecutive silent windows
+    // of ~10 s and ~7 s, separated by a short burst of accumulated
+    // notifications). A single probe read can "succeed" by matching a stale
+    // notification from a burst, yet the pipeline immediately re-enters its
+    // next silent window.
+    //
+    // Fix: send multiple Modbus fn 0x03 probe reads of register 0x0069 (Play
+    // State) at 1 s intervals. Each probe must respond in < 500 ms. Only when
+    // 3 CONSECUTIVE probes all respond quickly do we declare the pipeline
+    // stable.
+    //
+    // Blocking call: waits up to `timeoutMs` (default 25 s, covers the ~18 s
+    // unstable period with margin). Returns true if the pipeline is stable.
+    // Thread-safe.
+    // -----------------------------------------------------------------
+    bool waitForBleNotifications(int timeoutMs = 25000);
+
+    // -----------------------------------------------------------------
     // readRegisters — blocking Modbus fn 0x03 read of `count` consecutive
     // holding registers starting at `regAddr`.
     //

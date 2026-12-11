@@ -6,7 +6,6 @@
 #include "FastLatencyWindow.h"
 #include "ThreadAffinity.h"
 #include "HereSphereSync.h"
-#include "FredorchSplinePlanner.h"
 #include <gdiplus.h>
 #include <sys/timeb.h>
 #include <eh.h> // required for _set_se_translator
@@ -15,6 +14,7 @@
 #include <deque>
 #include <memory_resource>
 #include <algorithm>
+#include <ranges>
 #include <atomic>
 #include <thread>
 #include <condition_variable>
@@ -27,6 +27,7 @@
 #include <windows.h>    //  Win32 API: CreateMutexW / MessageBoxW / GetLastError / CloseHandle
 #include <functional>
 #include <cmath>
+#include <QStringView>
 
 #include <winrt/base.h> // WinRT apartment init (must happen before QApplication)
 
@@ -58,13 +59,48 @@ static std::thread             g_logWorkerThread;
 static size_t                  g_logDroppedCount = 0;
 static const size_t            g_logQueueMax = 4096; // Back-pressure cap: oldest lines are dropped
 
-double g_max_device_pos = 50;
-int g_num_splines = 4;
-int g_min_plateau_ms = 250;
-int g_min_move_duration_near_plateau_ms = 180;
+std::atomic<double> g_max_device_pos{ 50 };
+int g_max_segments = 8;
+int g_max_segments_between_plateaus = 2;
+
+double g_max_originspeed_diff = 1.25;
+double g_max_planned_deviation = 30.0;
+double g_max_result_deviation = 50.0;
+
+int g_min_plateau_planned_ms = 300;
+int g_min_plateau_result_ms = 200;
+int g_min_move_duration_near_plateau_planned_ms = 250;
+int g_min_move_duration_near_plateau_result_ms = 200;
+
+int g_min_stroke_duration_planned_ms = 100;
+int g_min_stroke_duration_result_ms = 80;
+int g_min_time_reserve_for_set_single_slot = 80;
+int g_min_stroke_wait_from_start_ms = 100;
+
+int g_min_segment_duration_forward_ms = 80;
+int g_min_segment_duration_backward_ms = 100;
+
+int g_max_stroke_delay_until_the_end_ms = 0;
+int g_min_time_offset_from_expected_time_to_action_start_ms_for_dir_check = 100;
+
 int g_max_hold_zone_epsilon = 3;
 int g_fredorch_start_delay = 50;
-int g_delta_hold_wait = 50;
+int g_delta_move_end_wait = 50;
+double g_max_pos_diff_on_single_move_mm = 5.0;
+int g_max_finished_stroke_end_video_time_dif_ms = 200;
+int g_max_stroke_end_video_time_dif_ms = 100;
+int dt_final_stroke_wait = 120;
+int g_max_peak_diff_err = 100;
+
+double g_direction_noise_threshold = 2.5;
+__int64 g_direction_max_look_back_ms = 400;
+
+double g_find_turnaround_peak_noise_threshold = 1.0;
+int g_find_turnaround_expected_peak_time_max_look_back_ms = 400;
+
+double g_stalled_noise_threshold = 2.0;
+int g_stalled_max_dtime_ms = 4000;
+int g_stalled_min_dtime_ms = 1000;
 
 fredorch_slots_info g_fredorch_slots_info;
 
@@ -262,6 +298,8 @@ QString g_hotkey_resume;
 QString g_hotkey_use_modify_funscript_functions;
 QString g_hotkey_funscript_time_shift_up;
 QString g_hotkey_funscript_time_shift_down;
+QString g_hotkey_max_device_pos_up;
+QString g_hotkey_max_device_pos_down;
 
 //---------------------------------------------------------------
 
@@ -505,7 +543,7 @@ inline bool   hismith_uses_ble()
 // Safe to call from any thread that owns a Qt event loop context.
 // Falls back to a plain sleep if no QApplication is available.
 // ---------------------------------------------------------------------------
-inline void event_pump_pause(int ms_total, int ms_tick = 10)
+void event_pump_pause(int ms_total, int ms_tick)
 {
     if (ms_total <= 0) return;
     const auto t0  = std::chrono::steady_clock::now();
@@ -1146,30 +1184,41 @@ struct FredorchFramesData
 
 struct TurnaroundPeak {
 	bool detected = false;
-	CurDirection new_dir = CurDirection::unknown; // forward = bottom peak (turnaround up), backward = top peak (turnaround down)
-	//double exact_time_ms = 0.0;                   // sub-frame exact peak timecode (in msec_video scale)
-	//double peak_pos = 0.0;                        // rod position at peak
-	int min_peak_time_ms = 0;                // "plateau" duration in noise zone +-0.5 (if there was a turnaround delay)
+	CurDirection new_dir = CurDirection::unknown;
+	int min_peak_time_ms = 0;
 	int max_peak_time_ms = 0;
+	double pos = 0.0;
 };
 
-TurnaroundPeak find_turnaround_peak(const std::pmr::deque<FrameData>& frames_data_history, CurDirection newDir, double noiseThreshold = 3, double posJitter = 0.5)
+TurnaroundPeak find_turnaround_peak(const std::pmr::deque<FrameData>& frames_data_history, CurDirection newDir, int expected_peak_time, int max_look_back_ms = g_find_turnaround_expected_peak_time_max_look_back_ms, QString* p_res_details = NULL)
 {
 	TurnaroundPeak res;
 	if (newDir == CurDirection::unknown)
 		return res;
 
-	// If newDir == backward, we just turned DOWN -> search for MAXIMUM (top peak).
-	// If newDir == forward, we just turned UP -> search for MINIMUM (bottom peak).
 	const bool findMax = (newDir == CurDirection::backward);
 
-	// 1. Find the index of the absolute extremum in the last ~250-300 ms window (no deeper than 15 frames)
 	double extremeVal = findMax ?  -1000 : 1000;
 	int start_time = frames_data_history.back().video_pos_in_ms;
-	int max_time_interval = 400;
+	int end_time = expected_peak_time - max_look_back_ms;
+
+	if (p_res_details)
+	{
+		*p_res_details += QString("\n\tfind_turnaround_peak: newDir:%1 expected_peak_time:%2 max_look_back_ms:%3 last_frame_time(start_time):%4")
+			.arg((int)newDir)
+			.arg(expected_peak_time)
+			.arg(max_look_back_ms)
+			.arg(VideoTimeToStr(start_time).c_str());
+	}
 
 	for (const auto& frame : frames_data_history | std::views::reverse) {
 		const double v = frame.pos;
+
+		if (frame.video_pos_in_ms < end_time)
+		{
+			break;
+		}
+
 		if (findMax ? (v >= extremeVal) : (v <= extremeVal)) {
 			if (findMax ? (v > extremeVal) : (v < extremeVal)) {
 				res.max_peak_time_ms = frame.video_pos_in_ms;
@@ -1177,82 +1226,33 @@ TurnaroundPeak find_turnaround_peak(const std::pmr::deque<FrameData>& frames_dat
 			extremeVal = v;
 			res.min_peak_time_ms = frame.video_pos_in_ms;
 		}
-
-		if ( (findMax ? ((extremeVal - v) >= noiseThreshold) : ((v - extremeVal) >= noiseThreshold)) ||
-			(start_time - frame.video_pos_in_ms >= max_time_interval) )
-		{
-			// We have already passed the nearest peak and entered the previous half-stroke - do not go further into the past!
-			break;
-		}
 	}
 
 	if (res.min_peak_time_ms != 0 && res.max_peak_time_ms != 0)
 	{
+		res.pos = extremeVal;
 		res.detected = true;
 	}
 
-	//// 2. Estimate the turnaround "plateau" width (all neighboring frames within +-posJitter noise from extremeVal)
-	//int leftEdge = peakIdx;
-	//while (leftEdge > minSearchIdx && std::abs(ffd.prev_poss[leftEdge - 1] - extremeVal) <= posJitter) {
-	//	--leftEdge;
-	//}
-	//int rightEdge = peakIdx;
-	//while (rightEdge < lastIdx && std::abs(ffd.prev_poss[rightEdge + 1] - extremeVal) <= posJitter) {
-	//	++rightEdge;
-	//}
+	if (p_res_details)
+	{
+		*p_res_details += QString("\n\tfind_turnaround_peak res: detected:%1 pos:%2 min_peak_time_ms:%3 max_peak_time_ms:%4")
+			.arg(res.detected)
+			.arg(res.pos)
+			.arg(VideoTimeToStr(res.min_peak_time_ms).c_str())
+			.arg(VideoTimeToStr(res.max_peak_time_ms).c_str());
+	}
 
-	//res.detected = true;
-	//res.new_dir = newDir;
-	//res.peak_pos = extremeVal;
-	//res.plateau_width_ms = static_cast<double>(ffd.msec_video_prev_poss[rightEdge] - ffd.msec_video_prev_poss[leftEdge]);
-
-	//// 3. If there was an explicit flat plateau at the top (> 1 frame in noise zone), exact turnaround center is the middle of the plateau
-	//if (rightEdge > leftEdge) {
-	//	res.exact_time_ms = 0.5 * (ffd.msec_video_prev_poss[leftEdge] + ffd.msec_video_prev_poss[rightEdge]);
-	//	return res;
-	//}
-
-	//// 4. If turnaround is sharp (1 frame at the top) and there are neighbors on both sides - parabolic interpolation via 3 points
-	//if (peakIdx > 0 && peakIdx < lastIdx) {
-	//	const double t1 = static_cast<double>(ffd.msec_video_prev_poss[peakIdx - 1]);
-	//	const double t2 = static_cast<double>(ffd.msec_video_prev_poss[peakIdx]);
-	//	const double t3 = static_cast<double>(ffd.msec_video_prev_poss[peakIdx + 1]);
-
-	//	const double y1 = ffd.prev_poss[peakIdx - 1];
-	//	const double y2 = ffd.prev_poss[peakIdx];
-	//	const double y3 = ffd.prev_poss[peakIdx + 1];
-
-	//	// Normalize time relative to t2 to avoid precision loss in float/double
-	//	const double x1 = t1 - t2;
-	//	const double x3 = t3 - t2;
-	//	const double denom = (x1 - x3) * x1 * x3;
-
-	//	if (std::abs(denom) > 1e-6) {
-	//		const double a = (x3 * (y1 - y2) - x1 * (y3 - y2)) / denom;
-	//		const double b = (x1 * x1 * (y3 - y2) - x3 * x3 * (y1 - y2)) / denom;
-
-	//		if (std::abs(a) > 1e-9) {
-	//			double dx_peak = -b / (2.0 * a);
-	//			// Noise spike protection: parabola vertex cannot go beyond neighbors [x1, x3]
-	//			dx_peak = std::clamp(dx_peak, x1, x3);
-	//			res.exact_time_ms = t2 + dx_peak;
-	//			res.peak_pos = y2 + a * dx_peak * dx_peak + b * dx_peak;
-	//			return res;
-	//		}
-	//	}
-	//}
-
-	//res.exact_time_ms = static_cast<double>(ffd.msec_video_prev_poss[peakIdx]);
 	return res;
 }
 
-CurDirection get_direction(double noiseThreshold = 1.8, __int64 maxLookbackMs = 400)
+CurDirection get_direction(double noiseThreshold = g_direction_noise_threshold, __int64 maxLookbackMs = g_direction_max_look_back_ms)
 {
 	FredorchFramesData& ffd = FredorchFramesData::get_instance();
 
-	if (ffd.num_prev_poss < 2)
+	if (ffd.num_prev_poss < 1)
 	{
-		return ffd.last_dir;
+		return CurDirection::unknown;
 	}
 
 	const int lastIdx = ffd.num_prev_poss - 1;
@@ -1261,34 +1261,51 @@ CurDirection get_direction(double noiseThreshold = 1.8, __int64 maxLookbackMs = 
 
 	CurDirection detected = CurDirection::unknown;
 
-	for (int i = lastIdx - 1; i >= 0; --i)
 	{
-		if ((curTime - ffd.msec_video_prev_poss[i]) > maxLookbackMs)
-		{
-			break;
-		}
+		double maxVal = curPos;
+		double minVal = curPos;
 
-		const double diff = curPos - ffd.prev_poss[i];
-		if (diff >= noiseThreshold)
+		for (int i = lastIdx - 1; i >= 0; --i)
 		{
-			detected = CurDirection::forward;
-			break;
-		}
-		if (diff <= -noiseThreshold)
-		{
-			detected = CurDirection::backward;
-			break;
+			if ((curTime - ffd.msec_video_prev_poss[i]) > maxLookbackMs)
+			{
+				break;
+			}
+
+			if (ffd.prev_poss[i] < minVal)
+			{
+				minVal = ffd.prev_poss[i];
+			}
+
+			if (ffd.prev_poss[i] > maxVal)
+			{
+				maxVal = ffd.prev_poss[i];
+			}
+
+			const double diff = curPos - ffd.prev_poss[i];
+
+			if (diff >= noiseThreshold)
+			{
+				if (curPos == maxVal)
+				{
+					detected = CurDirection::forward;
+				}
+				break;
+			}
+			else if (diff <= -noiseThreshold)
+			{
+				if (curPos == minVal)
+				{
+					detected = CurDirection::backward;
+				}
+				break;
+			}
 		}
 	}
 
-	if (detected != CurDirection::unknown)
-	{
-		ffd.last_dir = detected;
-		ffd.last_move_pos = curPos;
-		ffd.last_move_time_ms = curTime;
-		return ffd.last_dir;
-	}
-
+	ffd.last_dir = detected;
+	ffd.last_move_pos = curPos;
+	ffd.last_move_time_ms = curTime;
 	return ffd.last_dir;
 }
 
@@ -2612,7 +2629,7 @@ bool init_camera(cv::VideoCapture &capture)
 	if (!g_webcam_msmf_supported)
 	{
 		show_msg("Connecting to Webcam with default API ...\n", 120000, MessageType::Always);
-		capture.open(video_dev_id);
+		capture.open(video_dev_id, cv::CAP_ANY, { cv::CAP_PROP_HW_ACCELERATION, cv::VIDEO_ACCELERATION_NONE });
 
 		if (capture.isOpened())
 		{
@@ -2622,7 +2639,7 @@ bool init_camera(cv::VideoCapture &capture)
 		}
 		else
 		{
-			error_msg("ERROR: Failed to start Webcam video capture");
+			error_msg("ERROR: Failed to start Webcam video capture with default API");
 		}
 	}
 
@@ -4103,7 +4120,8 @@ bool get_fredorch_move_steps_info(std::vector<fredorch_splined_data>& fsd,
 
 	if (fsd_copy.size() > 10 || fsd_copy.size() == 0)
 	{
-		error_msg(QString("fsd_copy.size():%1 : fsd_copy.size() > 10 || fsd_copy.size() == 0"));
+		error_msg(QString("fsd_copy.size():%1 : fsd_copy.size() > 10 || fsd_copy.size() == 0")
+			.arg(fsd_copy.size()));
 		return false;
 	}
 
@@ -4222,8 +4240,10 @@ void get_sub_splined_data(std::vector<fredorch_splined_data>& funscript_data_spl
 // Output entries: (device_pos, device_speed, expected_time_to_action_end).
 // expected_time_to_action_end accumulates the real device segment times, so
 // it may drift slightly from the origin video timecodes (quantization).
-bool generate_fredorch_splined_funscript(const fredorch_funscript_data& ffd, int start_id, int set_time,
-	const fredorch_data& fd, double max_device_pos, int num_movements, int num_segments, int min_move_duration_near_plateau_ms, int min_plateau_ms, int max_hold_zone_epsilon,
+
+bool generate_fredorch_splined_funscript(const fredorch_funscript_data& ffd, int start_id, int set_time, int set_device_pos, int end_id,
+	const fredorch_data& fd, double max_device_pos, int num_movements, int max_segments, int max_segments_between_plateaus, int min_move_duration_near_plateau_ms, int min_plateau_ms, int min_stroke_duration_ms, int max_hold_zone_epsilon,
+	int min_segment_duration_forward_ms, int min_segment_duration_backward_ms,
 	std::vector<fredorch_splined_data>& funscript_data_splined, QString* p_res_details)
 {
 	bool res = false;
@@ -4233,22 +4253,44 @@ bool generate_fredorch_splined_funscript(const fredorch_funscript_data& ffd, int
 	if (max_hold_zone_epsilon < 0) max_hold_zone_epsilon = 0;
 	if (max_hold_zone_epsilon > 100) max_hold_zone_epsilon = 100;
 
-	int strokeStartId = start_id;
+	int strokeIdOffsetFromOrigin = 0;
+	int strokeStartId;
+	std::vector<QPair<int, double>> origin;
+	std::vector<fredorch_stroke_info> strokes_info;
 
-	int size = (int)ffd.funscript_data.size();
+	if (num_movements == 1)
+	{
+		for (int id=0; id < ffd.strokes_info.size(); id++)
+		{
+			if (ffd.strokes_info[id].stroke_end_id > start_id) { strokeIdOffsetFromOrigin = id; break; }
+		}
+		origin.assign(ffd.funscript_data.begin() + start_id, ffd.funscript_data.begin() + end_id + 1);
+		strokes_info.emplace_back(0, end_id - start_id, (origin.back().second - origin.front().second) > 0 ? CurDirection::forward : CurDirection::backward);
+		strokeStartId = 0;
+	}
+	else
+	{
+		strokeIdOffsetFromOrigin = 0;
+		origin = ffd.funscript_data;
+		strokes_info = strokes_info;
+		strokeStartId = start_id;
+	}
+
+	int size = (int)origin.size();
 	if (size == 0)
 	{
-		error_msg("ERROR: generate_fredorch_splined_funscript: origin funscript data is empty, cannot generate splined funscript");
-		return res;
-	}
-	if ((strokeStartId < 0) || (strokeStartId >= size))
-	{
-		error_msg(QString("ERROR: generate_fredorch_splined_funscript: strokeStartId %1 is out of range [0..%2] for splined funscript generation").arg(strokeStartId).arg(size - 1));
+		if (p_res_details)
+		{
+			*p_res_details += QString("ERROR: generate_fredorch_splined_funscript: origin funscript data is empty, cannot generate splined funscript\n");
+		}
 		return res;
 	}
 	if (fd.positions_data.empty() || fd.speeds_data.empty())
 	{
-		error_msg("ERROR: generate_fredorch_splined_funscript: fredorch statistics data is empty, cannot generate splined funscript");
+		if (p_res_details)
+		{
+			*p_res_details += QString("ERROR: generate_fredorch_splined_funscript: fredorch statistics data is empty, cannot generate splined funscript\n");
+		}
 		return res;
 	}
 
@@ -4256,25 +4298,26 @@ bool generate_fredorch_splined_funscript(const fredorch_funscript_data& ffd, int
 	const auto& spdData = fd.speeds_data;
 	const int maxDev = (int)std::round(max_device_pos);
 
-	// Work on a copy: the first stroke starting at strokeStartId is stretched /
-	// compressed in time so that its beginning sits exactly at set_time, while
-	// its end time stays fixed. All other actions keep their original times.
-	std::vector<QPair<int, double>> origin = ffd.funscript_data;
-
 	// Locate the end of the first stroke that starts at (or after) strokeStartId.
-	if (ffd.strokes_info.empty())
+	if (strokes_info.empty())
 	{
-		error_msg("ERROR: generate_fredorch_splined_funscript: stroke_end_ids is empty, cannot generate splined funscript");
+		if (p_res_details)
+		{
+			*p_res_details += QString("ERROR: generate_fredorch_splined_funscript: stroke_end_ids is empty, cannot generate splined funscript\n");
+		}
 		return res;
 	}
 	int strokeEndId = -1;
-	for (const auto& s : ffd.strokes_info)
+	for (const auto& s : strokes_info)
 	{
 		if (s.stroke_end_id > strokeStartId) { strokeEndId = s.stroke_end_id; break; }
 	}
 	if (strokeEndId < strokeStartId)
 	{
-		error_msg(QString("ERROR: generate_fredorch_splined_funscript: no stroke end id >= strokeStartId %1 found in stroke_end_ids").arg(strokeStartId));
+		if (p_res_details)
+		{
+			*p_res_details += QString("ERROR: generate_fredorch_splined_funscript: no stroke end id >= strokeStartId %1 found in stroke_end_ids\n").arg(strokeStartId);
+		}
 		return res;
 	}
 
@@ -4289,16 +4332,69 @@ bool generate_fredorch_splined_funscript(const fredorch_funscript_data& ffd, int
 		int origStartTime = origin[strokeStartId].first;
 		double strokeEndSecond = origin[strokeEndId].second;
 		int strokeEndTime = origin[strokeEndId].first;
-		int curDev = FredorchSplinePlanner::devPosForSecond(posData, origin[strokeStartId].second, maxDev);
+
+		// Compute the device position that would be derived from the origin
+		// data, and the target end position. These are needed to validate
+		// set_device_pos before using it.
+		const int computedStartDev = FredorchSplinePlanner::devPosForSecond(posData, origin[strokeStartId].second, maxDev);
+		const int targetDev = FredorchSplinePlanner::devPosForSecond(posData, strokeEndSecond, maxDev);
+
+		// Determine whether set_device_pos is valid and should override curDev.
+		// Conditions:
+		//   1. set_device_pos >= 0 (explicitly provided)
+		//   2. Snapped to grid, it must not equal targetDev (otherwise no movement)
+		//   3. Direction must not change: if original stroke is forward (start < end),
+		//      set_device_pos must still be < targetDev; if backward, set_device_pos > targetDev.
+		int curDev = computedStartDev;
+		bool yRescaleNeeded = false;
+		if (set_device_pos >= 0 && setT == set_time)
+		{
+			if (set_device_pos == targetDev)
+			{
+				if (p_res_details)
+				{
+					*p_res_details += QString("ERROR: generate_fredorch_splined_funscript: set_device_pos %1 which equals targetDev — no movement possible\n")
+						.arg(set_device_pos);
+				}
+				return res;
+			}
+			const bool origForward = (origin[strokeStartId].second < strokeEndSecond);
+			const bool setForward = (set_device_pos < targetDev);
+			if (origForward != setForward)
+			{
+				if (p_res_details)
+				{
+					*p_res_details += QString("ERROR: generate_fredorch_splined_funscript: set_device_pos %1 changes stroke direction (origForward:%2, setForward:%3, set_device_pos:%4, targetDev:%5)\n")
+						.arg(set_device_pos).arg(origForward).arg(setForward).arg(set_device_pos).arg(targetDev);
+				}
+				return res;
+			}
+			curDev = set_device_pos;
+			yRescaleNeeded = (set_device_pos != computedStartDev);
+		}
+
+		int min_segment_duration_ms = (origin[strokeEndId].second > origin[strokeStartId].second) ? min_segment_duration_forward_ms : min_segment_duration_backward_ms;
+
+		//// temporal
+		/*if (strokeIdOffsetFromOrigin + si == 102)
+		{
+			si = si;
+		}*/
 
 		if (setT > strokeEndTime)
 		{
-			error_msg(QString("ERROR: generate_fredorch_splined_funscript: set_time %1 ms is later than the stroke end time %2 ms").arg(setT).arg(strokeEndTime));
+			if (p_res_details)
+			{
+				*p_res_details += QString("ERROR: generate_fredorch_splined_funscript: set_time %1 ms is later than the stroke end time %2 ms\n").arg(setT).arg(strokeEndTime);
+			}
 			return res;
 		}
 		if ((strokeEndTime - setT) < 45)
 		{
-			error_msg(QString("ERROR: generate_fredorch_splined_funscript: resulting stroke duration %1 ms is below the 45 ms minimum").arg(strokeEndTime - setT));
+			if (p_res_details)
+			{
+				*p_res_details += QString("ERROR: generate_fredorch_splined_funscript: resulting stroke duration %1 ms is below the 45 ms minimum\n").arg(strokeEndTime - setT);
+			}
 			return res;
 		}
 
@@ -4313,18 +4409,24 @@ bool generate_fredorch_splined_funscript(const fredorch_funscript_data& ffd, int
 				double diff = (spanOrig - spanNew) / spanOrig;
 				if (diff >= 0.5)
 				{
-					error_msg(QString("ERROR: generate_fredorch_splined_funscript: "
-						"resulting stroke duration %1 ms smaller than target duration %2 with diff:%3")
-						.arg(spanNew)
-						.arg(spanOrig)
-						.arg(diff));
+					if (p_res_details)
+					{
+						*p_res_details += QString("ERROR: generate_fredorch_splined_funscript: "
+							"resulting stroke duration %1 ms smaller than target duration %2 with diff:%3\n")
+							.arg(spanNew)
+							.arg(spanOrig)
+							.arg(diff);
+					}
 					return res;
 				}
 			}
 
 			if ((strokeEndTime - setT) < 45)
 			{
-				error_msg(QString("ERROR: generate_fredorch_splined_funscript: resulting stroke time %1 ms is below the 45 ms minimum").arg(strokeEndTime - setT));
+				if (p_res_details)
+				{
+					*p_res_details += QString("ERROR: generate_fredorch_splined_funscript: resulting stroke time %1 ms is below the 45 ms minimum\n").arg(strokeEndTime - setT);
+				}
 				return res;
 			}
 
@@ -4339,7 +4441,27 @@ bool generate_fredorch_splined_funscript(const fredorch_funscript_data& ffd, int
 			}
 		}
 
-		const int targetDev = FredorchSplinePlanner::devPosForSecond(posData, strokeEndSecond, maxDev);
+		// -----------------------------------------------------------------
+		// Y-axis rescaling: if set_device_pos differs from the computed
+		// start device position, linearly rescale all origin .second values
+		// so that the start point reflects set_device_pos and the end point
+		// keeps its original .second. This adjusts the shape the DP planner
+		// will approximate.
+		// -----------------------------------------------------------------
+		if (yRescaleNeeded)
+		{
+			const double setSecond = FredorchSplinePlanner::secondForDevPos(posData, (double)curDev, maxDev);
+			const double computedStartSecond = origin[strokeStartId].second; // original, unmodified
+			const double denom = strokeEndSecond - computedStartSecond;
+			if (std::abs(denom) > 1e-9)
+			{
+				for (int i = strokeStartId; i <= strokeEndId; i++)
+				{
+					const double relProgress = (origin[i].second - computedStartSecond) / denom;
+					origin[i].second = setSecond + relProgress * (strokeEndSecond - setSecond);
+				}
+			}
+		}
 
 		// -----------------------------------------------------------------
 		// Iron-clad hold-zone detection on the rescaled origin.
@@ -4458,6 +4580,68 @@ bool generate_fredorch_splined_funscript(const fredorch_funscript_data& ffd, int
 					flat.push_back(z);
 			}
 			holdZones = flat;
+
+			// -----------------------------------------------------------------
+			// Flank correction: after the velocity filter a surviving zone may
+			// still leave a flanking movement shorter than min_move_duration_
+			// near_plateau_ms. Shrink such a zone (from its edges) so that every
+			// adjacent movement reaches min_move_duration_near_plateau_ms.
+			// Shrinking a zone only ever GROWS the neighbouring gaps, so this
+			// relaxation is monotonic and always converges. A zone may be
+			// shrunk down to g_min_plateau_result_ms; if even that is not
+			// enough to satisfy both flanks, drop the zone entirely (its
+			// whole duration is released into the moves).
+			// -----------------------------------------------------------------
+			{
+				const int bodyStart = origin[strokeStartId].first;
+				int guard = (int)holdZones.size() + 4;
+				bool changed = true;
+				while (changed && guard-- > 0)
+				{
+					changed = false;
+					for (size_t k = 0; k < holdZones.size(); ++k)
+					{
+						const bool atStart = (holdZones[k].t0 == bodyStart);
+						const bool atEnd = (holdZones[k].t1 == strokeEndTime);
+						const int leftFlank = atStart ? min_move_duration_near_plateau_ms
+							: (k > 0) ? (holdZones[k].t0 - holdZones[k - 1].t1)
+									  : (holdZones[k].t0 - bodyStart);
+						const int rightFlank = atEnd ? min_move_duration_near_plateau_ms
+							: (k + 1 < holdZones.size()) ? (holdZones[k + 1].t0 - holdZones[k].t1)
+														  : (strokeEndTime - holdZones[k].t1);
+						int needLeft = 0;
+						int needRight = 0;
+						if (!atStart)
+						{
+							const int d = min_move_duration_near_plateau_ms - leftFlank;
+							if (d > 0) needLeft = d;
+						}
+						if (!atEnd)
+						{
+							const int d = min_move_duration_near_plateau_ms - rightFlank;
+							if (d > 0) needRight = d;
+						}
+						if (needLeft + needRight <= 0)
+							continue; // flanks already satisfy the minimum
+						const int dur = holdZones[k].t1 - holdZones[k].t0;
+						const int maxShrink = dur - g_min_plateau_result_ms;
+						if (maxShrink >= needLeft + needRight)
+						{
+							holdZones[k].t0 += needLeft;
+							holdZones[k].t1 -= needRight;
+							changed = true;
+						}
+						else
+						{
+							// Even the maximum allowable shrink cannot give both
+							// flanks the required movement window: drop the zone.
+							holdZones.erase(holdZones.begin() + (long)k);
+							changed = true;
+							break; // indices shifted, restart the pass
+						}
+					}
+				}
+			}
 		}
 
 		const double targetStrokeMs = static_cast<double>(strokeEndTime - setT);
@@ -4465,51 +4649,126 @@ bool generate_fredorch_splined_funscript(const fredorch_funscript_data& ffd, int
 
 		// Plan one movement sub-stroke between two frozen anchor positions.
 		// First attempt: hold generation FORBIDDEN. Retry (only if the end
-		// time deviation exceeds 70 ms): holds ALLOWED. numSegs = min of the
+		// time deviation exceeds g_max_planned_deviation ms): holds ALLOWED. numSegs = min of the
 		// user segment count and the grid interval count of the sub-range.
 		// The candidate with the smallest end-time deviation is kept.
 		auto planMovement = [&](int fromDev, int toDev, int moveTStart, int desiredEnd,
 			std::vector<FredorchSplinePlanner::Segment>& outSegs, int* pUsedSegs) -> double
 		{
-			if (desiredEnd <= moveTStart) desiredEnd = moveTStart + 1;
+			if (desiredEnd <= moveTStart)
+			{
+				if (p_res_details)
+				{
+					*p_res_details += QString("ERROR: generate_fredorch_splined_funscript: desiredEnd:%1 <= moveTStart:%2\n")
+						.arg(desiredEnd)
+						.arg(moveTStart);
+				}
+				return 0.0;
+			}
 
 			const auto subGrid = FredorchSplinePlanner::gridBetween(posData, fromDev, toDev, maxDev);
 			const int maxSegs = (int)subGrid.size() - 1;
-
 			std::vector<FredorchSplinePlanner::Segment> best;
 			double bestAccum = 0.0;
 			double bestDev = std::numeric_limits<double>::infinity();
 
-			for (int attempt = 0; attempt < 2; attempt++)
+			if (maxSegs < 1)
 			{
-				const bool allowHold = (attempt == 1);
-				int numSegs = num_segments;
-				if (numSegs < 1) numSegs = 1;
-				if (maxSegs > 0 && numSegs > maxSegs) numSegs = maxSegs;
-				if (allowHold)
+				if (p_res_details)
 				{
-					numSegs = 2*numSegs;
+					*p_res_details += QString("ERROR: generate_fredorch_splined_funscript: maxSegs:%1 < 1\n")
+						.arg(maxSegs);
 				}
-				if (pUsedSegs) *pUsedSegs = numSegs;
+				return 0.0;
+			}
 
-				std::vector<FredorchSplinePlanner::Segment> cand;
-				if (!FredorchSplinePlanner::planHalfStrokeDP(posData, spdData, origin,
-					fromDev, toDev, moveTStart, desiredEnd, maxDev, numSegs, min_plateau_ms, cand, allowHold))
-					continue;
-				if (cand.empty())
-					continue;
-
-				double acc = 0.0;
-				for (const auto& seg : cand) acc += seg.time_ms;
-				const double dev = std::abs(acc - static_cast<double>(desiredEnd - moveTStart));
-				if (dev < bestDev)
+			// Phase 1: no hold, try segment counts from high to low (step -1)
+			// Phase 2: if phase 1 best deviation > g_max_planned_deviation ms, retry WITH hold,
+			//          starting from 2*maxSegs down to 1 (step -1)
+			{
+				int minSegmentDurationMs = min_segment_duration_ms;
+				if ((moveTStart == strokeStartTime) && (desiredEnd == strokeEndTime))
 				{
-					bestDev = dev;
-					bestAccum = acc;
-					best = cand;
+					if (desiredEnd - moveTStart < min_segment_duration_ms)
+					{
+						minSegmentDurationMs = (2 * (desiredEnd - moveTStart)) / 3;
+					}
+					else if ((desiredEnd - moveTStart >=1.5 * min_segment_duration_ms) && (desiredEnd - moveTStart <= 2.2 * min_segment_duration_ms))
+					{
+						minSegmentDurationMs = min((3 * (desiredEnd - moveTStart)) / 8, min_segment_duration_ms);
+					}
 				}
-				if (dev <= 70.0)
-					break; // good enough, stop retrying
+
+				if (desiredEnd - moveTStart < minSegmentDurationMs)
+				{
+					return 0.0;
+				}
+				const int baseSegs = ((moveTStart == strokeStartTime) && (desiredEnd == strokeEndTime)) ? max_segments : max_segments_between_plateaus;
+				const int segsStart = std::clamp(baseSegs, 1, min(maxSegs, (int)((desiredEnd - moveTStart) / minSegmentDurationMs)));
+
+				// Phase 1: allowHold = false
+				for (double max_originspeed_diff = g_max_originspeed_diff; max_originspeed_diff <= 2.0; max_originspeed_diff += 0.25)
+				{
+					for (int numSegs = segsStart; numSegs >= 1; numSegs--)
+					{
+						if (pUsedSegs) *pUsedSegs = numSegs;
+
+						std::vector<FredorchSplinePlanner::Segment> cand;
+						if (!FredorchSplinePlanner::planHalfStrokeDP(posData, spdData, origin,
+							fromDev, toDev, moveTStart, desiredEnd, maxDev, numSegs, min_plateau_ms, cand, false, max_segments_between_plateaus, min_move_duration_near_plateau_ms, minSegmentDurationMs, max_originspeed_diff))
+							continue;
+						if (cand.empty())
+							continue;
+
+						double acc = 0.0;
+						for (const auto& seg : cand) acc += seg.time_ms;
+						const double dev = std::abs(acc - static_cast<double>(desiredEnd - moveTStart));
+						if (dev < bestDev)
+						{
+							bestDev = dev;
+							bestAccum = acc;
+							best = cand;
+						}
+						if (bestDev <= g_max_planned_deviation)
+							break; // good enough, stop phase 1
+					}
+					if (bestDev <= g_max_planned_deviation)
+						break; // good enough, stop phase 1
+				}
+
+				// Phase 2: allowHold = true (only if phase 1 was not good enough)
+
+				if ((bestDev > g_max_result_deviation) && (desiredEnd - moveTStart >= min_plateau_ms + min_move_duration_near_plateau_ms))
+				{
+					for (double max_originspeed_diff = g_max_originspeed_diff; max_originspeed_diff <= 2.0; max_originspeed_diff += 0.25)
+					{
+						for (int numSegs = 2 * maxSegs; numSegs >= 1; numSegs--)
+						{
+							if (pUsedSegs) *pUsedSegs = numSegs;
+
+							std::vector<FredorchSplinePlanner::Segment> cand;
+							if (!FredorchSplinePlanner::planHalfStrokeDP(posData, spdData, origin,
+								fromDev, toDev, moveTStart, desiredEnd, maxDev, numSegs, min_plateau_ms, cand, true, max_segments_between_plateaus, min_move_duration_near_plateau_ms, min_segment_duration_ms, max_originspeed_diff))
+								continue;
+							if (cand.empty())
+								continue;
+
+							double acc = 0.0;
+							for (const auto& seg : cand) acc += seg.time_ms;
+							const double dev = std::abs(acc - static_cast<double>(desiredEnd - moveTStart));
+							if (dev < bestDev)
+							{
+								bestDev = dev;
+								bestAccum = acc;
+								best = cand;
+							}
+							if (bestDev <= g_max_result_deviation)
+								break; // good enough, stop phase 2
+						}
+						if (bestDev <= g_max_result_deviation)
+							break; // good enough, stop phase 2
+					}
+				}
 			}
 
 			outSegs = best;
@@ -4548,15 +4807,18 @@ bool generate_fredorch_splined_funscript(const fredorch_funscript_data& ffd, int
 			const double acc = planMovement(curP, toDev, curT, desiredEnd, segs, &usedSegs);
 			if (segs.empty())
 			{
-				error_msg(QString("ERROR: generate_fredorch_splined_funscript: DP planner failed for movement %1 -> %2 in [%3..%4] ms")
-					.arg(curP).arg(toDev).arg(curT).arg(desiredEnd));
+				if (p_res_details)
+				{
+					*p_res_details += QString("ERROR: generate_fredorch_splined_funscript: DP planner failed for movement %1 -> %2 in [%3..%4] ms\n")
+						.arg(curP).arg(toDev).arg(curT).arg(desiredEnd);
+				}
 				return false;
 			}
 			if (p_res_details)
 			{
 				const double residual = (desiredEnd - curT) - acc;
 				*p_res_details +=
-					QString("\n\tgenerate_fredorch_splined_funscript: movement %1 -> %2: planned:%3 ms vs target:%4 ms (deviation:%5 ms, residual:%6 ms, segments:%7, usedSegs:%8)")
+					QString("generate_fredorch_splined_funscript: movement %1 -> %2: planned:%3 ms vs target:%4 ms (deviation:%5 ms, residual:%6 ms, segments:%7, usedSegs:%8)")
 					.arg(curP).arg(toDev)
 					.arg(acc, 0, 'f', 0).arg(desiredEnd - curT, 0, 'f', 0)
 					.arg(std::abs(acc - static_cast<double>(desiredEnd - curT)), 0, 'f', 0)
@@ -4574,7 +4836,7 @@ bool generate_fredorch_splined_funscript(const fredorch_funscript_data& ffd, int
 						;
 					segDump += QString("(@%1)").arg(cum, 0, 'f', 0);
 				}
-				*p_res_details += segDump;
+				*p_res_details += segDump + "\n";
 			}
 
 			for (const auto& seg : segs)
@@ -4586,11 +4848,6 @@ bool generate_fredorch_splined_funscript(const fredorch_funscript_data& ffd, int
 				lastEntry.expected_time_to_action_end = setT;
 				funscript_data_splined_single_stroke.push_back(lastEntry);
 			}
-			// Pad with copies of the last entry if the DP produced fewer
-			// segments than requested (the device is already at the end).
-			const int padCount = usedSegs - (int)segs.size();
-			for (int i = 0; i < padCount; i++)
-				funscript_data_splined_single_stroke.push_back(lastEntry);
 
 			curT = setT; // the actual end of the movement re-anchors the hold
 			curP = toDev;
@@ -4637,11 +4894,14 @@ bool generate_fredorch_splined_funscript(const fredorch_funscript_data& ffd, int
 				{
 					if (prev.device_pos != curr.device_pos)
 					{
-						error_msg(QString("Hold zone merge error: adjacent stop segments have different device_pos (%1 != %2) at time %3..%4")
-							.arg(prev.device_pos)
-							.arg(curr.device_pos)
-							.arg(prev.expected_time_to_action_start)
-							.arg(curr.expected_time_to_action_end));
+						if (p_res_details)
+						{
+							*p_res_details += QString("Hold zone merge error: adjacent stop segments have different device_pos (%1 != %2) at time %3..%4\n")
+								.arg(prev.device_pos)
+								.arg(curr.device_pos)
+								.arg(VideoTimeToStr(prev.expected_time_to_action_start).c_str())
+								.arg(VideoTimeToStr(curr.expected_time_to_action_end).c_str());
+						}
 						return res;
 					}
 
@@ -4677,51 +4937,113 @@ bool generate_fredorch_splined_funscript(const fredorch_funscript_data& ffd, int
 					seg.expected_time_to_action_start =
 						funscript_data_splined_single_stroke[i - 1].expected_time_to_action_end;
 				}
+				else
+				{
+					seg.expected_time_to_action_start = strokeStartT;
+				}
 
 				const int hold_dur = seg.expected_time_to_action_end - seg.expected_time_to_action_start;
-				if (hold_dur < min_plateau_ms - 100)
+				if (hold_dur < g_min_plateau_result_ms)
 				{
-					error_msg(QString("Hold zone duration too short at idx %1 (%2 ms < %3 ms, time %4..%5)")
-						.arg(i)
-						.arg(hold_dur)
-						.arg(min_plateau_ms - 100)
-						.arg(seg.expected_time_to_action_start)
-						.arg(seg.expected_time_to_action_end));
+					if (p_res_details)
+					{
+						*p_res_details += QString("Hold zone duration too short at stroke %1 (%2 ms < %3 ms, time %4..%5)\n")
+							.arg(strokeIdOffsetFromOrigin + si)
+							.arg(hold_dur)
+							.arg(g_min_plateau_result_ms)
+							.arg(VideoTimeToStr(seg.expected_time_to_action_start).c_str())
+							.arg(VideoTimeToStr(seg.expected_time_to_action_end).c_str());
+					}
 					return res;
 				}
 			}
 		}
 
-		// Checking movements durations near hold zones
+		// Checking max segments and movements durations in sub moves in stroke
 		if (!funscript_data_splined_single_stroke.empty())
 		{
-			for (size_t i = 0; i < funscript_data_splined_single_stroke.size(); ++i)
+			int move_start_id = -1, move_end_id = -1;
+			std::vector <QPair<int, int>> sub_moves;
+
+			for (int i = 0; i < funscript_data_splined_single_stroke.size(); ++i)
 			{
-				const auto& seg = funscript_data_splined_single_stroke[i];
-
-				// Skip hold zones themselves — only check movement segments adjacent to them
-				if (seg.device_speed == FredorchSplinePlanner::DEVICE_STOP_SPEED)
-					continue;
-
-				const bool has_hold_before = (i > 0) &&
-					(funscript_data_splined_single_stroke[i - 1].device_speed == FredorchSplinePlanner::DEVICE_STOP_SPEED);
-
-				const bool has_hold_after = (i + 1 < funscript_data_splined_single_stroke.size()) &&
-					(funscript_data_splined_single_stroke[i + 1].device_speed == FredorchSplinePlanner::DEVICE_STOP_SPEED);
-
-				if (has_hold_before || has_hold_after)
+				if (funscript_data_splined_single_stroke[i].device_speed != FredorchSplinePlanner::DEVICE_STOP_SPEED)
 				{
-					const int move_dur = seg.expected_time_to_action_end - seg.expected_time_to_action_start;
-					if (move_dur < min_move_duration_near_plateau_ms)
+					if (move_start_id == -1)
 					{
-						error_msg(QString("Move duration near plateau too short at stroke %1 (%2 ms < %3 ms, time %4..%5)")
-							.arg(si)
-							.arg(move_dur)
-							.arg(min_move_duration_near_plateau_ms)
-							.arg(seg.expected_time_to_action_start)
-							.arg(seg.expected_time_to_action_end));
+						move_start_id = i;
+						move_end_id = -1;
+					}
+				}
+				else
+				{
+					if (move_start_id != -1)
+					{
+						move_end_id = i - 1;
+						sub_moves.emplace_back(move_start_id, move_end_id);
+					}
+					move_start_id = -1;
+					move_end_id = -1;
+				}
+			}
+			if (move_start_id > 0)
+			{
+				move_end_id = funscript_data_splined_single_stroke.size() - 1;
+				sub_moves.emplace_back(move_start_id, move_end_id);
+			}
+
+			if (sub_moves.size() > 0)
+			{
+				for (auto& move : sub_moves)
+				{
+					move_start_id = move.first;
+					move_end_id = move.second;
+					int segments_between_plateaus = move_end_id - move_start_id + 1;
+
+					if (segments_between_plateaus > max_segments_between_plateaus)
+					{
+						if (p_res_details)
+						{
+							*p_res_details += QString("Sub-movement exceeds max slot limit (%1 > %2 segments) ending at stroke %3 (time %4..%5)\n")
+								.arg(segments_between_plateaus)
+								.arg(max_segments_between_plateaus)
+								.arg(strokeIdOffsetFromOrigin + si)
+								.arg(VideoTimeToStr(funscript_data_splined_single_stroke[move_start_id].expected_time_to_action_start).c_str())
+								.arg(VideoTimeToStr(funscript_data_splined_single_stroke[move_end_id].expected_time_to_action_end).c_str());
+						}
 						return res;
 					}
+
+					const int move_dur = funscript_data_splined_single_stroke[move_end_id].expected_time_to_action_end - funscript_data_splined_single_stroke[move_start_id].expected_time_to_action_start;
+					if (move_dur < g_min_move_duration_near_plateau_result_ms)
+					{
+						if (p_res_details)
+						{
+							*p_res_details += QString("Move duration near plateau too short at stroke %1 (%2 ms < %3 ms, time %4..%5)\n")
+								.arg(strokeIdOffsetFromOrigin + si)
+								.arg(move_dur)
+								.arg(g_min_move_duration_near_plateau_result_ms)
+								.arg(VideoTimeToStr(funscript_data_splined_single_stroke[move_start_id].expected_time_to_action_start).c_str())
+								.arg(VideoTimeToStr(funscript_data_splined_single_stroke[move_end_id].expected_time_to_action_end).c_str());
+						}
+						return res;
+					}
+				}
+			}
+			else
+			{
+				if (funscript_data_splined_single_stroke.size() > max_segments)
+				{
+					if (p_res_details)
+					{
+						*p_res_details += QString("Move without any holds has too many segments at stroke %1 (%2 > %3, time %4..%5)\n")
+							.arg(strokeIdOffsetFromOrigin + si)
+							.arg(funscript_data_splined_single_stroke.size())
+							.arg(max_segments)
+							.arg(VideoTimeToStr(funscript_data_splined_single_stroke[move_start_id].expected_time_to_action_start).c_str())
+							.arg(VideoTimeToStr(funscript_data_splined_single_stroke[move_end_id].expected_time_to_action_end).c_str());
+					}
+					return res;
 				}
 			}
 		}
@@ -4813,9 +5135,9 @@ bool generate_fredorch_splined_funscript(const fredorch_funscript_data& ffd, int
 
 				const double mt = FredorchSplinePlanner::mmTotal(posData, maxDev);
 				const double refMmStart = std::clamp(
-					std::clamp(FredorchSplinePlanner::sampleOriginSecondAt(ffd.funscript_data, winStart), 0.0, 100.0) / 100.0 * mt, 0.0, 1e9);
+					std::clamp(FredorchSplinePlanner::sampleOriginSecondAt(origin, winStart), 0.0, 100.0) / 100.0 * mt, 0.0, 1e9);
 				const double refMmEnd = std::clamp(
-					std::clamp(FredorchSplinePlanner::sampleOriginSecondAt(ffd.funscript_data, winEnd), 0.0, 100.0) / 100.0 * mt, 0.0, 1e9);
+					std::clamp(FredorchSplinePlanner::sampleOriginSecondAt(origin, winEnd), 0.0, 100.0) / 100.0 * mt, 0.0, 1e9);
 				const double avgRefSpeed = std::abs(refMmEnd - refMmStart) / ((winEnd - winStart) / 1000.0);
 
 				// Nearest device speed to the reference average velocity.
@@ -4863,54 +5185,26 @@ bool generate_fredorch_splined_funscript(const fredorch_funscript_data& ffd, int
 			}
 		}
 
-		// Checking max segments in sub moves in stroke
-		if (!funscript_data_splined_single_stroke.empty())
-		{
-			int current_move_run = 0;
-
-			for (size_t i = 0; i < funscript_data_splined_single_stroke.size(); ++i)
-			{
-				const auto& seg = funscript_data_splined_single_stroke[i];
-
-				if (seg.device_speed == FredorchSplinePlanner::DEVICE_STOP_SPEED)
-				{
-					// Hold zone closes the current sub-movement — reset the counter
-					current_move_run = 0;
-				}
-				else
-				{
-					++current_move_run;
-					if (current_move_run > num_segments)
-					{
-						error_msg(QString("Sub-movement exceeds max slot limit (%1 > %2 segments) ending at stroke %3 (time %4..%5)")
-							.arg(current_move_run)
-							.arg(num_segments)
-							.arg(si)
-							.arg(seg.expected_time_to_action_start)
-							.arg(seg.expected_time_to_action_end));
-						return res;
-					}
-				}
-			}
-
-		}
-
 		// Cheking stroke time end diff
 		if (!funscript_data_splined_single_stroke.empty())
 		{
 			int diff = funscript_data_splined_single_stroke.back().expected_time_to_action_end - strokeEndTime;
 
-			if (std::abs(diff) > 200)
+			if (std::abs(diff) > g_max_stroke_end_video_time_dif_ms)
 			{
-				error_msg(QString("Splined stroke:%1 time end is to different (diff:%2) from orig end time:%3")
-					.arg(si)
-					.arg(diff)
-					.arg(strokeEndTime));
+				if (p_res_details)
+				{
+					*p_res_details += QString("Splined stroke:%1 time end diff:%2>g_max_stroke_end_video_time_dif_ms:%3, orig end time:%4\n")
+						.arg(strokeIdOffsetFromOrigin + si)
+						.arg(diff)
+						.arg(g_max_stroke_end_video_time_dif_ms)
+						.arg(VideoTimeToStr(strokeEndTime).c_str());
+				}
 				return res;
 			}
 		}
 
-		// Cheking stroke duration diff vs original
+		// Cheking stroke duration
 		if (!funscript_data_splined_single_stroke.empty())
 		{
 			const double origDuration = (double)(strokeEndTime - origStartTime);
@@ -4921,28 +5215,59 @@ bool generate_fredorch_splined_funscript(const fredorch_funscript_data& ffd, int
 				double diff = (origDuration - splinedDuration) / origDuration;
 				if (diff >= 0.5)
 				{
-					error_msg(QString("Splined stroke:%1 duration %2 ms smaller than target duration %3 with diff:%4")
-						.arg(si)
-						.arg(splinedDuration)
-						.arg(origDuration)
-						.arg(diff));
+					if (p_res_details)
+					{
+						*p_res_details += QString("Splined stroke:%1 duration:%2 ms smaller than funscript original duration:%3 with diff:%4, original end time:%5\n")
+							.arg(strokeIdOffsetFromOrigin + si)
+							.arg(splinedDuration)
+							.arg(origDuration)
+							.arg(diff)
+							.arg(VideoTimeToStr(strokeEndTime).c_str());
+					}
 					return res;
 				}
 			}
-		}
 
-		if (p_res_details)
-		{
-			*p_res_details +=
-				QString("\n\tgenerate_fredorch_splined_funscript: stroke %1 -> %2: total_duration:%3 ms vs target:%4 ms (deviation:%5 ms, hold_zones:%6)")
-					.arg(curDev).arg(targetDev)
-					.arg(setT - strokeStartT, 0, 'f', 0).arg(targetStrokeMs, 0, 'f', 0)
-					.arg(std::abs(static_cast<double>(setT - strokeStartT) - targetStrokeMs), 0, 'f', 0).arg((int)holdZones.size());
+			if (splinedDuration < min_stroke_duration_ms)
+			{
+				if (p_res_details)
+				{
+					*p_res_details += QString("Splined stroke:%1 duration %2 < %3 minimal supported duration : funscript original duration:%4, original end time:%5\n")
+						.arg(strokeIdOffsetFromOrigin + si)
+						.arg(splinedDuration)
+						.arg(min_stroke_duration_ms)
+						.arg(origDuration)
+						.arg(VideoTimeToStr(strokeEndTime).c_str());
+				}
+				return res;
+			}
 		}
 
 		if (!funscript_data_splined_single_stroke.empty())
 		{
 			funscript_data_splined.append_range(funscript_data_splined_single_stroke);
+
+			if (p_res_details)
+			{
+				int total_duration = funscript_data_splined.back().expected_time_to_action_end - funscript_data_splined.front().expected_time_to_action_start;
+				int hold_zones = 0;
+
+				for (auto& seg : funscript_data_splined)
+				{
+					if (seg.device_speed == FredorchSplinePlanner::DEVICE_STOP_SPEED)
+					{
+						hold_zones++;
+					}
+				}
+
+				*p_res_details +=
+					QString("generate_fredorch_splined_funscript: stroke %1 -> %2: total_duration:%3 ms vs target:%4 ms (deviation:%5 ms, hold_zones:%6, segments:%7)\n")
+					.arg(curDev).arg(targetDev)
+					.arg(total_duration, 0, 'f', 0).arg(targetStrokeMs, 0, 'f', 0)
+					.arg(std::abs(static_cast<double>(total_duration) - targetStrokeMs), 0, 'f', 0).arg(hold_zones)
+					.arg(funscript_data_splined.size());
+			}
+
 			return true;
 		}
 		else
@@ -4953,10 +5278,10 @@ bool generate_fredorch_splined_funscript(const fredorch_funscript_data& ffd, int
 
 	// Each stroke boundary is pre-computed in ffd.stroke_end_ids:
 	// stroke k spans [stroke_end_ids[k-1] (or strokeStartId for k=0), stroke_end_ids[k]].
-	const int num_strokes = (int)ffd.strokes_info.size();
+	const int num_strokes = (int)strokes_info.size();
 	for (int si = 0; si < num_strokes; si++)
 	{
-		strokeEndId = ffd.strokes_info[si].stroke_end_id;
+		strokeEndId = strokes_info[si].stroke_end_id;
 		if (strokeEndId <= strokeStartId)
 			continue; // skip strokes entirely located before strokeStartId
 
@@ -4976,13 +5301,21 @@ bool generate_fredorch_splined_funscript(const fredorch_funscript_data& ffd, int
 // Saves the generated splined funscript as a standard funscript JSON file.
 // Device positions are converted back to funscript pos (0-100) using the
 // non-linear mm calibration: pos = 100 - round(secondForDevPos(device_pos)).
-bool save_splined_funscript(QString save_path, const std::vector<fredorch_splined_data>& funscript_data_splined, int start_time, double start_pos, double max_device_pos, const fredorch_data& fd)
+bool save_splined_funscript(QString save_path, const std::vector<fredorch_splined_data>& funscript_data_splined, int start_time, double start_device_pos, const fredorch_data& fd)
 {
+	double max_device_pos = start_device_pos;
 	bool res = false;
 	std::vector<fredorch_splined_data> fds;
 
-	int dev_req_start_pos = FredorchSplinePlanner::devPosForSecond(fd.positions_data, start_pos, max_device_pos);
-	fds.emplace_back(dev_req_start_pos, FredorchSplinePlanner::DEVICE_STOP_SPEED, start_time, start_time);
+	for (auto& fsd : funscript_data_splined)
+	{
+		if (fsd.device_pos > max_device_pos)
+		{
+			max_device_pos = fsd.device_pos;
+		}
+	}
+
+	fds.emplace_back(start_device_pos, FredorchSplinePlanner::DEVICE_STOP_SPEED, start_time, start_time);
 	fds.append_range(funscript_data_splined);
 
 	if (fds.empty())
@@ -5022,7 +5355,7 @@ bool save_splined_funscript(QString save_path, const std::vector<fredorch_spline
 // video_pos_in_ms is preserved as the "at" field.
 // res_pos is computed by normalizing pos to [0..100] using global min/max:
 //   res_pos = 100 - round(((pos - min_pos) * 100) / (max_pos - min_pos))
-bool save_frames_data_history_funscript(QString save_path, const std::pmr::deque<FrameData>& frames_data_history, fredorch_data& fd, double max_device_pos)
+bool save_frames_data_history_funscript(QString save_path, const std::pmr::deque<FrameData>& frames_data_history, fredorch_data& fd)
 {
 	bool res = false;
 
@@ -5034,7 +5367,7 @@ bool save_frames_data_history_funscript(QString save_path, const std::pmr::deque
 
 	// Find global min and max pos across all frames
 	double min_pos = 0;
-	double max_pos = FredorchSplinePlanner::mmForDevPos(fd.positions_data, max_device_pos);
+	double max_pos = 10;
 
 	for (const auto& fd : frames_data_history)
 	{
@@ -6745,6 +7078,17 @@ QString get_add_msg_data()
 		return "";
 	}
 
+	QString device_specific_msg;
+
+	if (g_runing_funscript_hismith)
+	{
+		device_specific_msg = QString("\nDiff start hismith pos: %1°").arg((int)g_d_from_search_start_pos);
+	}
+	else if (g_funscript_fredorch)
+	{
+		device_specific_msg = QString("\nMax device pos: %1").arg((int)g_max_device_pos);
+	}
+
     QString add_msg_data = QString(
         "Current time: %1 (hour:min:sec)\n"
 		"Current video actions will end in: %2 (min:sec)\n"
@@ -6755,7 +7099,7 @@ QString get_add_msg_data()
         .arg(get_time_to_cur_actions_end())
         .arg(g_video_player_status.rate)
 		.arg(g_funscript_time_shift_ms)
-		.arg((g_runing_funscript_hismith || g_funscript_fredorch) ? QString("") : QString("\nDiff start hismith pos: %1°").arg((int)g_d_from_search_start_pos))
+		.arg(device_specific_msg)
 		;
     if (g_modify_funscript)
     {
@@ -7219,18 +7563,65 @@ bool is_fredorch_position_stalled(double cur_pos, __int64 time_ms, bool initiali
 		min_pos = cur_pos;
 	}
 
-	if (std::abs(cur_pos - anchor_pos) >= 1)
+	if (std::abs(cur_pos - anchor_pos) >= g_stalled_noise_threshold)
 	{
 		anchor_pos = cur_pos;
 		anchor_time_ms = time_ms;
 		return false;
 	}
 
-	return ( ((time_ms - anchor_time_ms) >= 2000) ||
-			(((time_ms - anchor_time_ms) >= 500) && (std::abs(max_pos - min_pos) >= 1)) );
+	return ( ((time_ms - anchor_time_ms) >= g_stalled_max_dtime_ms) ||
+			(((time_ms - anchor_time_ms) >= g_stalled_min_dtime_ms) && (std::abs(max_pos - min_pos) >= g_stalled_noise_threshold)) );
 }
 
 //---------------------------------------------------------------
+
+struct DynamicSync {
+	double dif_avg = 0.0;       // sliding average of error (~15-20 strokes window)
+	double script_offset = 0.0; // global script time offset (ms)
+	double base_corr = 50.0;    // equivalent of the base 50.0 constant
+	bool initialized = false;
+
+	void reset() {
+		dif_avg = 0.0;
+		script_offset = 0.0;
+		base_corr = 50.0;
+		initialized = false;
+	}
+
+	// Called after each stroke completes
+	double update_and_get_corr(double dif) {
+		// 1. Discard one-off anomalies (pause, packet drop, etc.)
+		dif = std::clamp(dif, -200.0, 200.0);
+
+		if (!initialized) {
+			dif_avg = dif;
+			initialized = true;
+		}
+		else {
+			// alpha = 0.07 corresponds to smoothing over ~15-20 strokes
+			constexpr double alpha = 0.07;
+			dif_avg = alpha * dif + (1.0 - alpha) * dif_avg;
+		}
+
+		// 2. Slowly pull the global script offset to bring dif_avg -> 0.
+		// Dead zone ±5 ms removes unnecessary "floating" near zero.
+		if (std::abs(dif_avg) > 5.0) {
+			constexpr double k_offset = 0.15; // smooth error transfer to offset
+			const double step = k_offset * dif_avg;
+
+			script_offset -= step; // shift script playback time
+			dif_avg -= step; // immediately account for the shift in the accumulated average to avoid over-correction
+
+			// 3. Adjust the base compression constant using the exact formula
+			// (accounting for the fact that script_offset absorbed part of the offset)
+			base_corr = std::clamp(base_corr + 0.45 * step, 10.0, 90.0);
+		}
+
+		// 4. Fast loop for the current stroke (the working formula)
+		return base_corr + 0.45 * dif;
+	}
+};
 
 struct FredorchPhaseCorrector {
 	double residual_bias_ms = 0.0;
@@ -7240,12 +7631,12 @@ struct FredorchPhaseCorrector {
 	std::map<int, double> corrections;
 
 	double base_bias(double delta_pos, double dur_ms) {
-		call_n++;
+		/*call_n++;
 
 		if (call_n == 2)
 		{
 			return 50;
-		}
+		}*/
 
 		return 0;
 
@@ -7299,22 +7690,92 @@ struct FredorchPhaseCorrector {
 
 //---------------------------------------------------------------
 
+class LockFreeSplineStorage {
+public:
+	LockFreeSplineStorage(size_t total_strokes, int start_id = 0)
+		: splines_(total_strokes), start_id_(start_id) {}
+
+	void setSpline(int stroke_id, std::vector<fredorch_splined_data> data) {
+		int idx = stroke_id - start_id_;
+		splines_[idx] = std::move(data);
+		last_ready_idx_.store(idx, std::memory_order_release);
+		last_ready_idx_.notify_all();
+	}
+
+	std::vector<fredorch_splined_data>* waitAndGetSpline(int stroke_id) {
+		int idx = stroke_id - start_id_;
+		if (idx < 0 || idx >= static_cast<int>(splines_.size())) {
+			return nullptr;
+		}
+
+		int current = last_ready_idx_.load(std::memory_order_acquire);
+
+		// Wait until the required index is computed OR abort is triggered
+		while (current < idx && !is_aborted_.load(std::memory_order_acquire)) {
+			last_ready_idx_.wait(current, std::memory_order_acquire);
+			current = last_ready_idx_.load(std::memory_order_acquire);
+		}
+
+		// If the required index is already computed, return it, even if abort was pressed later!
+		if (current >= idx) {
+			return &splines_[idx];
+		}
+
+		return nullptr; // Thread was interrupted before reaching this stroke_id
+	}
+
+	void abort() {
+		is_aborted_.store(true, std::memory_order_release);
+		last_ready_idx_.notify_all(); // Wake up all waiters
+	}
+
+public:
+	std::vector<std::vector<fredorch_splined_data>> splines_;
+	int start_id_;
+	std::atomic<int> last_ready_idx_{-1};
+	std::atomic<bool> is_aborted_{false};
+};
+
+//---------------------------------------------------------------
+
+QString formatString(QString str) {
+	QStringView view(str);
+	auto notNewline = [](QChar c) { return c != u'\n'; };
+
+	auto first = std::ranges::find_if(view, notNewline);
+	if (first == view.end()) {
+		return QStringLiteral("\n\t");
+	}
+
+	auto last = std::ranges::find_if(view | std::views::reverse, notNewline).base();
+
+	str = QStringView(first, last).toString();
+
+	str.replace(u'\n', QStringLiteral("\n\t"));
+	str.prepend(u"\n\t");
+
+	return str;
+}
+
+//---------------------------------------------------------------
 void run_fredorch_funscript()
 {
 	std::function<void()> cleanup = [] {};
 	g_results_file_path = g_root_dir + "\\res_data\\!results_" + get_cur_time_str() + ".txt";
 	g_results_file_data.clear();
 	QString funscript_fname, last_load_funscript_fname, last_load_funscript_video_filepath;
-	double d_cur_from_search_start_pos, d_exp_from_search_start_pos, cur_pos, search_start_pos;
+	double d_cur_from_search_start_pos, d_exp_from_search_start_pos, cur_pos, zero_pos_mm = 0.0, search_start_pos;
 	__int64 msec_video_cur_pos, msec_video_prev_pos;
+	int frame_video_pos;
 	double dt = 0, dmove = 0;
 	double dpos;
 	double cur_speed, prev_cur_speed = 0, action_start_speed;
 	int start_video_pos, cur_video_pos = 0;
 
-	g_funscript_time_shift_ms = g_funscript_time_shift_ms_default = 0;
+	g_funscript_time_shift_ms = g_funscript_time_shift_ms_default;
 
 	double prev_rate = 1;
+	double prev_max_device_pos = g_max_device_pos;
 	QString last_play_video_filepath;
 	fredorch_funscript_data ffd;
 	bool get_res = true;
@@ -7366,14 +7827,28 @@ void run_fredorch_funscript()
 	// Connecting to Fredorch F21S
 	// (the controller sends the Program Mode init sequence on connect)
 
+	qDebug().noquote() << QString("run_fredorch_funscript: connect_to_fredorch");
 	if (!g_pW->connect_to_fredorch(QString::number(ble_address, 16)))
 	{
+		error_msg("Test Connect To Fredorch: failed");
 		return cleanup();
 	}
+
 	cleanup = [prev = std::move(cleanup)] {
+		qDebug().noquote() << QString("run_fredorch_funscript: disconnect_from_fredorch");
 		g_pW->disconnect_from_fredorch();
 		prev();
 	};
+
+	// BLE notification pipeline stability probe: after a warm-reconnect the
+	// YXlinksSPP bridge's FFB2 notification pipeline enters a repeating
+	// silence/burst cycle lasting ~18 s. Wait for STABLE activity before
+	// sending any move/play commands.
+	if (!g_pW->fredorch_waitForBleNotifications())
+	{
+		error_msg("BLE notification pipeline probe timed out.\nThe device may not respond to commands.");
+		return cleanup();
+	}
 
 	//-----------------------------------------------------
 	// Connecting to Webcam
@@ -7416,6 +7891,7 @@ void run_fredorch_funscript()
 	show_msg("", 0, MessageType::Clean);
 	show_msg("Getting Fredorch F21S zero location ...", 5000, MessageType::Always);
 
+	qDebug().noquote() << QString("run_fredorch_funscript: fredorch_moveTo");
 	if (!g_pW->fredorch_moveTo(0, {
 		{30, 7, 0, 7},
 		FredorchF21sController::FREDORCH_EMPTY_SLOT,
@@ -7429,13 +7905,31 @@ void run_fredorch_funscript()
 		FredorchF21sController::FREDORCH_EMPTY_SLOT,
 		}))
 	{
-		error_msg("fredorch_moveTo(...) failed");
+		error_msg("Getting Fredorch F21S zero location: fredorch_moveTo(...) failed");
 		return cleanup();
 	}
+
 	g_pW->fredorch_LoopOff();
 	g_pW->fredorch_Play();
+	QCoreApplication::processEvents(QEventLoop::AllEvents);
 
-	std::this_thread::sleep_for(std::chrono::milliseconds(7000));
+	FredorchFramesData::clear();
+	if (!get_fredorch_next_frame_and_cur_direction(capture, frame, cur_pos, msec_video_cur_pos, cur_dir, NULL, false, false, NULL, "", "", true, true))
+	{
+		return cleanup();
+	}
+	is_fredorch_position_stalled(cur_pos, msec_video_cur_pos, false);
+
+	do
+	{
+		if (!get_fredorch_next_frame_and_cur_direction(capture, frame, cur_pos, msec_video_cur_pos, cur_dir))
+		{
+			error_msg("get_fredorch_next_frame_and_cur_direction(...) failed");
+			return cleanup();
+		}
+		event_pump_pause(10);
+	} while (!is_fredorch_position_stalled(cur_pos, msec_video_cur_pos, true) && !g_stop_run);
+
 	g_pW->fredorch_Pause();
 
 	FredorchFramesData::clear();
@@ -7558,7 +8052,7 @@ void run_fredorch_funscript()
 			{
 				do
 				{
-					std::this_thread::sleep_for(std::chrono::milliseconds(100));
+					event_pump_pause(100);
 					g_video_player_status = g_threaded_player_status.make_video_player_status();
 					get_cur_video_pos(g_video_player_status, cur_time, cur_video_pos, false);
 					g_actual_video_pos = cur_video_pos;
@@ -7577,7 +8071,7 @@ void run_fredorch_funscript()
 			{
 				do
 				{
-					std::this_thread::sleep_for(std::chrono::milliseconds(100));
+					event_pump_pause(100);
 					g_video_player_status = g_threaded_player_status.make_video_player_status();
 					get_cur_video_pos(g_video_player_status, cur_time, cur_video_pos, false);
 					g_actual_video_pos = cur_video_pos;
@@ -7593,7 +8087,7 @@ void run_fredorch_funscript()
 				{
 					do
 					{
-						std::this_thread::sleep_for(std::chrono::milliseconds(100));
+						event_pump_pause(100);
 						g_video_player_status = g_threaded_player_status.make_video_player_status();
 						get_cur_video_pos(g_video_player_status, cur_time, cur_video_pos, false);
 						g_actual_video_pos = cur_video_pos;
@@ -7622,7 +8116,7 @@ void run_fredorch_funscript()
 
 					do
 					{
-						std::this_thread::sleep_for(std::chrono::milliseconds(100));
+						event_pump_pause(100);
 						g_video_player_status = g_threaded_player_status.make_video_player_status();
 						get_cur_video_pos(g_video_player_status, cur_time, cur_video_pos);
 						g_actual_video_pos = cur_video_pos;
@@ -7660,7 +8154,7 @@ void run_fredorch_funscript()
 				{
 					do
 					{
-						std::this_thread::sleep_for(std::chrono::milliseconds(100));
+						event_pump_pause(100);
 						g_video_player_status = g_threaded_player_status.make_video_player_status();
 						get_cur_video_pos(g_video_player_status, cur_time, cur_video_pos);
 						g_actual_video_pos = cur_video_pos;
@@ -7694,38 +8188,55 @@ void run_fredorch_funscript()
 			QString start_info;
 
 			g_video_player_status = g_threaded_player_status.make_video_player_status();
+
+			if (!g_video_player_status.is_paused)
+			{
+				g_video_player_status = g_threaded_player_status.make_video_player_status(VideoPlayerCommand::Pause);
+				g_video_player_status = g_threaded_player_status.make_video_player_status();
+			}
+
+			auto get_shifted_video_pos = [](int video_pos) {
+				return video_pos - 50 - g_funscript_time_shift_ms;
+			};
+
 			get_cur_video_pos(g_video_player_status, cur_time, cur_video_pos);
 			g_actual_video_pos = cur_video_pos;
-			search_video_pos = cur_video_pos + g_funscript_time_shift_ms;
+			search_video_pos = get_shifted_video_pos(cur_video_pos);
 			prev_rate = g_video_player_status.rate;
 
 			for (cur_plan_stroke_id = 0; cur_plan_stroke_id < ffd.strokes_info.size(); cur_plan_stroke_id++)
 			{
-				stroke_begin_id = ffd.strokes_info[cur_plan_stroke_id].stroke_begin_id;
-				stroke_end_id = ffd.strokes_info[cur_plan_stroke_id].stroke_end_id;
-
-				if ( (ffd.strokes_info[cur_plan_stroke_id].stroke_dir == 1) &&
-					((int)((double)(ffd.funscript_data[stroke_end_id].first - search_video_pos) / g_video_player_status.rate) > 1500) )
+				if ( (ffd.strokes_info[cur_plan_stroke_id].stroke_dir == forward) &&
+					((int)((double)(ffd.funscript_data[ffd.strokes_info[cur_plan_stroke_id].stroke_begin_id].first - search_video_pos) / g_video_player_status.rate) > g_fredorch_start_delay) )
 				{
 					found_start = true;
 					first_cur_stroke_id = cur_plan_stroke_id;
 					break;
 				}
-
 			}
+
+			cur_plan_stroke_id = first_cur_stroke_id;
+			stroke_begin_id = ffd.strokes_info[first_cur_stroke_id].stroke_begin_id;
+			stroke_end_id = ffd.strokes_info[first_cur_stroke_id].stroke_end_id;
+
+			start_info += QString("\n\tfirst_cur_stroke_id:%1 stroke_begin_time:%2 search_video_pos:%3 cur_video_pos:%4")
+				.arg(first_cur_stroke_id)
+				.arg(VideoTimeToStr(ffd.funscript_data[stroke_begin_id].first).c_str())
+				.arg(VideoTimeToStr(search_video_pos).c_str())
+				.arg(VideoTimeToStr(cur_video_pos).c_str());
 
 			if (!found_start)
 			{
 				show_msg(QString("There is not funscript data at this video pos in forward dirrection\nThe first action is at: %1").arg(VideoTimeToStr(ffd.funscript_data[0].first).c_str()), 5000);
 				do
 				{
-					std::this_thread::sleep_for(std::chrono::milliseconds(100));
+					event_pump_pause(100);
 					g_video_player_status = g_threaded_player_status.make_video_player_status();
 					get_cur_video_pos(g_video_player_status, cur_time, cur_video_pos);
 					g_actual_video_pos = cur_video_pos;
 					if (ffd.funscript_data.size() > 0)
 					{
-						if (cur_video_pos < ffd.funscript_data[ffd.funscript_data.size() - 1].first)
+						if (get_shifted_video_pos(cur_video_pos) < ffd.funscript_data[ffd.funscript_data.size() - 1].first)
 						{
 							break;
 						}
@@ -7748,7 +8259,7 @@ void run_fredorch_funscript()
 				{
 					show_msg(QString("The first funscript video action will be afte %1 seconds at pos: %2")
 						.arg((int)((double)(ffd.funscript_data[stroke_begin_id].first - search_video_pos) / (g_video_player_status.rate * 1000.0)))
-						.arg(VideoTimeToStr(ffd.funscript_data[stroke_begin_id].first + g_funscript_time_shift_ms).c_str()), 5000, MessageType::Always);
+						.arg(VideoTimeToStr(ffd.funscript_data[stroke_begin_id].first).c_str()), 5000, MessageType::Always);
 				}
 			}
 
@@ -7802,33 +8313,76 @@ void run_fredorch_funscript()
 			int results_size = 0;
 
 			uint64_t pool_size_bytes = min(static_cast<uint64_t>(g_webcam_fps *
-				((double)(ffd.funscript_data[ffd.funscript_data.size() - 1].first + 200 + std::abs(g_funscript_time_shift_ms) - cur_video_pos) / (g_video_player_status.rate * 1000.0)) *
+				((double)(ffd.funscript_data[ffd.funscript_data.size() - 1].first + 200 - get_shifted_video_pos(cur_video_pos)) / (g_video_player_status.rate * 1000.0)) *
 				(double)sizeof(FrameData) * 1.2), 1ULL << 30); // no more than 1 Gbyte
 			std::pmr::monotonic_buffer_resource mem_pool(pool_size_bytes);
 			std::pmr::deque<FrameData> frames_data_history(&mem_pool);
 
 			int dtime = 0;
 
+			LockFreeSplineStorage splines_storage(ffd.strokes_info.size() - first_cur_stroke_id, first_cur_stroke_id);
+
+			prev_max_device_pos = g_max_device_pos;
+
+			auto start_splines_worker = [&splines_storage, &ffd, &fd, &prev_max_device_pos](int start_stroke_id) {
+				return std::jthread([&splines_storage, &ffd, start_stroke_id, &fd, &prev_max_device_pos](std::stop_token stoken) {
+					for (int id = start_stroke_id; id < static_cast<int>(ffd.strokes_info.size()); ++id) {
+						if (stoken.stop_requested()) {
+							splines_storage.abort();
+							return;
+						}
+
+						std::vector<fredorch_splined_data> result;
+						QString error_details;
+
+						if (prev_max_device_pos != g_max_device_pos)
+						{
+							splines_storage.abort();
+							return;
+						}
+
+						if (!generate_fredorch_splined_funscript(ffd, ffd.strokes_info[id].stroke_begin_id,
+							ffd.funscript_data[ffd.strokes_info[id].stroke_begin_id].first,
+							-1,
+							ffd.strokes_info[id].stroke_end_id,
+							fd, prev_max_device_pos, 1, g_max_segments, g_max_segments_between_plateaus,
+							g_min_move_duration_near_plateau_planned_ms, g_min_plateau_planned_ms, g_min_stroke_duration_planned_ms,
+							g_max_hold_zone_epsilon, g_min_segment_duration_forward_ms, g_min_segment_duration_backward_ms, result, &error_details))
+						{
+							show_msg(QString("generate_fredorch_splined_funscript(...) failed\n----------\n") + error_details + "----------\n", 5000, MessageType::Clean);
+							splines_storage.abort();
+							return;
+						}
+
+						splines_storage.setSpline(id, std::move(result));
+					}
+					});
+			};
+
+			std::jthread get_splines = start_splines_worker(first_cur_stroke_id);
+
 			start_video_pos = cur_video_pos;
 			QString start_video_name = g_video_player_status.video_filepath;
 
 			bool position_was_aligned = false;
 			bool video_was_paused = g_video_player_status.is_paused;
-			int dev_req_start_pos = FredorchSplinePlanner::devPosForSecond(fd.positions_data, ffd.funscript_data[stroke_begin_id].second, g_max_device_pos);
+			int dev_req_start_pos = FredorchSplinePlanner::devPosForSecond(fd.positions_data, ffd.funscript_data[stroke_begin_id].second, prev_max_device_pos);
 			double dev_req_start_pos_mm = FredorchSplinePlanner::mmForDevPos(fd.positions_data, dev_req_start_pos);
+			int start_strokes_device_pos = dev_req_start_pos;
 
 			FredorchFramesData::clear();
 			if (!get_fredorch_next_frame_and_cur_direction(capture, frame, cur_pos, msec_video_cur_pos, cur_dir))
 			{
 				error_msg("get_fredorch_next_frame_and_cur_direction(...) failed");
+				get_splines.request_stop();
 				break;
 			}
 
-			if (std::abs(cur_pos - dev_req_start_pos_mm) <= 5)
+			if (std::abs(cur_pos + zero_pos_mm - dev_req_start_pos_mm) <= 5)
 			{
 				position_was_aligned = true;
 			}
-			else if (g_is_video_player_time_in_milliseconds && g_video_player_status.is_paused)
+			else if (g_is_video_player_time_in_milliseconds)
 			{
 				if (!g_pW->fredorch_moveTo(0, {
 					{dev_req_start_pos, 5, dev_req_start_pos, 5},
@@ -7843,7 +8397,8 @@ void run_fredorch_funscript()
 					FredorchF21sController::FREDORCH_EMPTY_SLOT,
 					}))
 				{
-					error_msg("fredorch_moveTo(...) failed");
+					error_msg(QString("Setting device start pos:%1 : fredorch_moveTo(...) failed").arg(dev_req_start_pos));
+					get_splines.request_stop();
 					break;
 				}
 				g_pW->fredorch_Play();
@@ -7853,6 +8408,7 @@ void run_fredorch_funscript()
 				{
 					error_msg("get_fredorch_next_frame_and_cur_direction(...) failed");
 					g_pW->fredorch_Pause();
+					get_splines.request_stop();
 					break;
 				}
 				is_fredorch_position_stalled(cur_pos, msec_video_cur_pos, false);
@@ -7862,6 +8418,7 @@ void run_fredorch_funscript()
 					if (!get_fredorch_next_frame_and_cur_direction(capture, frame, cur_pos, msec_video_cur_pos, cur_dir))
 					{
 						error_msg("get_fredorch_next_frame_and_cur_direction(...) failed");
+						get_splines.request_stop();
 						break;
 					}
 				} while (!is_fredorch_position_stalled(cur_pos, msec_video_cur_pos, true) && !g_stop_run);
@@ -7876,38 +8433,28 @@ void run_fredorch_funscript()
 			start_time = cur_time;
 			start_video_pos = cur_video_pos;
 
+			if (!g_video_player_status.is_paused)
+			{
+				g_video_player_status = g_threaded_player_status.make_video_player_status(VideoPlayerCommand::Pause);
+				get_splines.request_stop();
+				continue;
+			}
+
 			if (g_stop_run || g_pause || g_video_freezed || g_was_change_in_use_modify_funscript_functions ||
 				(last_play_video_filepath != g_video_player_status.video_filepath) ||
-				( ((double)(ffd.funscript_data[stroke_end_id].first + g_funscript_time_shift_ms - g_fredorch_start_delay - cur_video_pos) /
-					(double)(ffd.funscript_data[stroke_end_id].first - ffd.funscript_data[stroke_begin_id].first)) < 0.5) ||
-				(cur_video_pos < search_video_pos) || (prev_rate != g_video_player_status.rate) ||
-				(g_is_video_player_time_in_milliseconds && !video_was_paused && g_video_player_status.is_paused))
+				(get_shifted_video_pos(cur_video_pos) != search_video_pos) ||
+				(prev_rate != g_video_player_status.rate))
 			{
 				if (g_pause)
 				{
-					g_video_player_status = g_threaded_player_status.make_video_player_status();
-					if (!g_video_player_status.is_paused && (g_video_player_status.video_filepath.size() > 0))
-					{
-						g_video_player_status = g_threaded_player_status.make_video_player_status(VideoPlayerCommand::Pause);
-					}
 					if (g_update)
 					{
 						show_cur_execution_status(QString("Paused execution funscript.\n"), 2000);
 					}
 				}
+				get_splines.request_stop();
 				continue;
 			}
-
-			if (g_video_player_status.is_paused)
-			{
-				show_msg(QString("Ready to go!\n%1").arg(get_add_msg_data()), 5000, MessageType::Always, g_modify_funscript);
-			}
-			else
-			{
-				show_msg(QString("Runing!\n%1").arg(get_add_msg_data()), 2000, MessageType::Always, g_modify_funscript);
-			}
-
-			start_info += QString("\ncur_video_time:%1 before wait for video run").arg(VideoTimeToStr(cur_video_pos).c_str());
 
 			if (g_update)
 			{
@@ -7917,14 +8464,21 @@ void run_fredorch_funscript()
 			}
 
 			std::vector<fredorch_splined_data> all_splined_data;
-			all_splined_data.reserve(ffd.strokes_info.size() * g_num_splines);
+			all_splined_data.reserve(ffd.strokes_info.size() * g_max_segments);
 
 			FredorchPhaseCorrector phase_corrector;
 			phase_corrector.reset();
 
 			std::vector<fredorch_splined_data> splined_data, sub_splined_data;
 			std::vector<fredorch_move_steps_info> fmsi;
+			std::map<int, int> stroke_expected_start_ms; // stroke_id -> expected_time_to_action_start
 			std::map<int, int> stroke_expected_end_ms; // stroke_id -> expected_time_to_action_end
+			std::map<int, int> stroke_updated_expected_end_ms;
+			std::map<int, double> stroke_expected_start_pos_mm;
+			std::map<int, double> stroke_expected_end_pos_mm;
+			std::map<int, TurnaroundPeak> stroke_peak_end;
+			std::map<int, int> stroke_peak_diff_vs_expected;
+			std::map<int, std::vector<fredorch_splined_data>> stroke_splined_data; // stroke_id -> std::vector<fredorch_splined_data>
 
 			int fsi_begin, fsi_end;
 			QString actions_end_with = "success", add_info;
@@ -7932,9 +8486,7 @@ void run_fredorch_funscript()
 			cur_spline_id = 0;
 			g_fredorch_slots_info.clear();
 
-			g_threaded_player_status.start(g_video_player_status, 250);
-
-			g_video_player_status = g_threaded_player_status.getLatestState();
+			g_video_player_status = g_threaded_player_status.make_video_player_status();
 			get_cur_video_pos(g_video_player_status, cur_time, cur_video_pos);
 			g_actual_video_pos = cur_video_pos;
 			prev_cur_video_pos = cur_video_pos;
@@ -7949,7 +8501,24 @@ void run_fredorch_funscript()
 
 			cur_dir = unknown;
 			FredorchFramesData::clear();
-			cur_run_stroke_id = cur_plan_stroke_id;
+			cur_plan_stroke_id = first_cur_stroke_id;
+			cur_run_stroke_id = first_cur_stroke_id;
+
+			auto pause_run = [&cur_video_pos, &cur_time, &add_info](QString msg) {
+				add_info += "\n\t" + msg;
+				show_msg(msg, 5000, MessageType::Clean);
+
+				g_threaded_player_status.stop();
+				g_video_player_status = g_threaded_player_status.make_video_player_status();
+				get_cur_video_pos(g_video_player_status, cur_time, cur_video_pos);
+				g_actual_video_pos = cur_video_pos;
+
+				if (!g_video_player_status.is_paused)
+				{
+					g_video_player_status = g_threaded_player_status.make_video_player_status(VideoPlayerCommand::Pause);
+					g_video_player_status = g_threaded_player_status.make_video_player_status();
+				}
+			};
 
 			auto get_cur_video_pos_str = [&start_video_pos, &cur_time, &start_time, &Frequency] {
 				QueryPerformanceCounter(&cur_time);
@@ -7960,62 +8529,61 @@ void run_fredorch_funscript()
 			};
 
 			auto make_stop_checks = [&last_play_video_filepath, &cur_video_pos, &search_video_pos, &prev_rate,
-				&video_was_paused, &results, &cur_run_stroke_id, &first_cur_stroke_id, &add_info, &prev_cur_video_pos] {
+				&video_was_paused, &results, &cur_run_stroke_id, &first_cur_stroke_id, &add_info, &prev_cur_video_pos, &pause_run] {
 				bool res = false;
 
-				if ((int)((double)(cur_video_pos - prev_cur_video_pos) / g_video_player_status.rate) > 10000)
+				if ((int)((double)(cur_video_pos - prev_cur_video_pos) / g_video_player_status.rate) > 300)
 				{
-					add_info += QString("\n\t(cur_video_pos:%1 - prev_cur_video_pos:%2) / g_video_player_status.rate > 10000")
+					pause_run(QString("\n\t(cur_video_pos:%1 - prev_cur_video_pos:%2) / g_video_player_status.rate > 300")
 						.arg(cur_video_pos)
-						.arg(prev_cur_video_pos);
+						.arg(prev_cur_video_pos));
 				}
 				else if ((int)((double)(cur_video_pos - prev_cur_video_pos) / g_video_player_status.rate) < -300)
 				{
-					add_info += QString("\n\t(cur_video_pos:%1 - prev_cur_video_pos:%2) / g_video_player_status.rate < -300")
+					pause_run(QString("\n\t(cur_video_pos:%1 - prev_cur_video_pos:%2) / g_video_player_status.rate < -300")
 						.arg(cur_video_pos)
-						.arg(prev_cur_video_pos);
-				}
-				else if (cur_video_pos < search_video_pos)
-				{
-					add_info += QString("\n\tcur_video_pos:%1 < search_video_pos:%2")
-						.arg(cur_video_pos)
-						.arg(search_video_pos);
+						.arg(prev_cur_video_pos));
 				}
 				else if (prev_rate != g_video_player_status.rate)
 				{
-					add_info += QString("\n\t(prev_rate:%1 != g_video_player_status.rate:%2)")
+					pause_run(QString("\n\t(prev_rate:%1 != g_video_player_status.rate:%2)")
 						.arg(prev_rate)
-						.arg(g_video_player_status.rate);
+						.arg(g_video_player_status.rate));
 				}
 				else if (g_video_player_status.is_paused)
 				{
-					add_info += QString("\n\tg_video_player_status.is_paused == true");
+					pause_run(QString("\n\tg_video_player_status.is_paused == true"));
 				}
 				else if (last_play_video_filepath != g_video_player_status.video_filepath)
 				{
-					add_info += QString("\n\tlast_play_video_filepath:%1 != g_video_player_status.video_filepath:%2")
+					pause_run(QString("\n\tlast_play_video_filepath:%1 != g_video_player_status.video_filepath:%2")
 						.arg(last_play_video_filepath)
-						.arg(g_video_player_status.video_filepath);
+						.arg(g_video_player_status.video_filepath));
 				}
 				else if (g_stop_run)
 				{
-					add_info += QString("\n\tg_stop_run == true");
+					pause_run(QString("\n\tg_stop_run == true"));
 				}
 				else if (g_pause)
 				{
-					add_info += QString("\n\tg_pause == true");
+					pause_run(QString("\n\tg_pause == true"));
 				}
 				else if (g_video_freezed)
 				{
-					add_info += QString("\n\tg_video_freezed == true");
+					pause_run(QString("\n\tg_video_freezed == true"));
 				}
 				else if (g_was_change_in_use_modify_funscript_functions)
 				{
-					add_info += QString("\n\tg_was_change_in_use_modify_funscript_functions == true");
+					pause_run(QString("\n\tg_was_change_in_use_modify_funscript_functions == true"));
 				}
 				else if (g_pW && g_pW->isFredorchBatchRetryFailed())
 				{
-					add_info += QString("\n\tisBatchRetryFailed() == true (BLE echo lost — control lost)");
+					pause_run(QString("\n\tisBatchRetryFailed() == true (BLE echo lost — control lost)"));
+				}
+				else if (g_video_player_status.rate != 1.0)
+				{
+					pause_run(QString("\n\tg_video_player_status.rate:%1 != 1.0")
+					.arg(g_video_player_status.rate));
 				}
 				else
 				{
@@ -8029,12 +8597,12 @@ void run_fredorch_funscript()
 				return res;
 			};
 
-			auto get_all_latest_states = [&capture, &frame, &cur_pos, &msec_video_cur_pos, &cur_dir, &frames_data_history,
+			auto get_all_latest_states = [&capture, &frame, &cur_pos, &frame_video_pos, &msec_video_cur_pos, &cur_dir, &frames_data_history,
 				&prev_vp_st_poll_time, &prev_cur_video_pos, &cur_video_pos, &add_info, &last_play_video_filepath, &prev_rate,
-				&start_video_pos, &start_time, &cur_time, &prev_get_pos_time, &Frequency, &make_stop_checks] {
+				&start_video_pos, &start_time, &cur_time, &prev_get_pos_time, &Frequency, &make_stop_checks, &pause_run] {
 				if (!get_fredorch_next_frame_and_cur_direction(capture, frame, cur_pos, msec_video_cur_pos, cur_dir))
 				{
-					error_msg("get_fredorch_next_frame_and_cur_direction(...) failed");
+					pause_run("get_fredorch_next_frame_and_cur_direction(...) failed");
 					return false;
 				}
 				QueryPerformanceCounter(&cur_time);
@@ -8048,7 +8616,7 @@ void run_fredorch_funscript()
 				{
 					__int64 start_time_in_ms = (start_time.QuadPart * (__int64)1000) / Frequency.QuadPart;
 					__int64 frame_time_in_ms = g_delta_frame_read_time_vs_video_time + msec_video_cur_pos - g_webcam_end_to_end_latency;
-					int frame_video_pos = start_video_pos + (int)((double)(frame_time_in_ms - start_time_in_ms) * g_video_player_status.rate);
+					frame_video_pos = start_video_pos + (int)((double)(frame_time_in_ms - start_time_in_ms) * g_video_player_status.rate);
 					frames_data_history.push_back({ cur_pos, frame_video_pos });
 				}
 
@@ -8076,6 +8644,145 @@ void run_fredorch_funscript()
 				return true;
 			};
 
+			auto get_splined_data = [&splines_storage, &add_info, &get_cur_video_pos_str, &ffd, &fd, &splined_data, &pause_run, &prev_max_device_pos,
+			&get_splines, &start_splines_worker, &first_cur_stroke_id, &stroke_splined_data](int stroke_id, int set_time) {
+				std::vector<fredorch_splined_data> sub_splined_data_tmp;
+				std::vector<fredorch_splined_data>* p_splined_data_tmp;
+				bool max_device_pos_changed = false;
+				double cur_max_device_pos = g_max_device_pos;
+				int set_device_pos = -1;
+
+				if (prev_max_device_pos != cur_max_device_pos)
+				{
+					prev_max_device_pos = cur_max_device_pos;
+					max_device_pos_changed = true;
+
+					if (stroke_id != first_cur_stroke_id)
+					{
+						if (!stroke_splined_data.contains(stroke_id - 1))
+						{
+							pause_run(QString("get_splined_data: %1 : !stroke_splined_data.contains(stroke_id:%2 - 1), first_cur_stroke_id:%3")
+								.arg(get_cur_video_pos_str())
+								.arg(stroke_id)
+								.arg(first_cur_stroke_id));
+							return false;
+						}
+						set_device_pos = stroke_splined_data[stroke_id - 1].back().device_pos;
+					}
+				}
+
+				add_info += QString("\n\tget_splined_data: started... : %1 : stroke_id:%2")
+					.arg(get_cur_video_pos_str())
+					.arg(stroke_id);
+
+				p_splined_data_tmp = splines_storage.waitAndGetSpline(stroke_id);
+				if (p_splined_data_tmp == nullptr)
+				{
+					pause_run(QString("get_splined_data: get generate_fredorch_splined_funscript failed: %1 : stroke_id:%2")
+						.arg(get_cur_video_pos_str())
+						.arg(stroke_id));
+					return false;
+				}
+
+				int _hold_zone_spline_id = get_hold_zone_spline_id(*p_splined_data_tmp, 0);
+
+				if (_hold_zone_spline_id == -1 || max_device_pos_changed)
+				{
+					QString error_details;
+					if (!generate_fredorch_splined_funscript(ffd, ffd.strokes_info[stroke_id].stroke_begin_id,
+						set_time,
+						set_device_pos,
+						ffd.strokes_info[stroke_id].stroke_end_id,
+						fd, prev_max_device_pos, 1,
+						g_max_segments, g_max_segments_between_plateaus, g_min_move_duration_near_plateau_planned_ms, g_min_plateau_planned_ms, g_min_stroke_duration_result_ms, g_max_hold_zone_epsilon, g_min_segment_duration_forward_ms, g_min_segment_duration_backward_ms, splined_data, &error_details))
+					{
+						pause_run(QString("get_splined_data: generate_fredorch_splined_funscript failed: %1 : stroke_id:%2")
+							.arg(get_cur_video_pos_str())
+							.arg(stroke_id) + "\n----------\n" + error_details + "----------\n");
+						return false;
+					}
+					add_info += formatString(error_details);
+				}
+				else
+				{
+					int set_time_start_diff = set_time - ffd.funscript_data[ffd.strokes_info[stroke_id].stroke_begin_id].first;
+					int available_time = 0;
+					for (int id = 0; id <= p_splined_data_tmp->size(); id++)
+					{
+						if ((*p_splined_data_tmp)[id].device_speed == FredorchSplinePlanner::DEVICE_STOP_SPEED)
+						{
+							int hold_dur = (*p_splined_data_tmp)[id].expected_time_to_action_end - (*p_splined_data_tmp)[id].expected_time_to_action_start;
+							available_time += hold_dur - g_min_plateau_result_ms;
+						}
+					}
+
+					add_info += QString("\n\tget_splined_data: pregenerated has holds: available_time:%1 vs set_time_start_diff:%2 : stroke_id:%3")
+						.arg(available_time)
+						.arg(set_time_start_diff)
+						.arg(stroke_id);
+
+					if (available_time >= set_time_start_diff)
+					{
+						add_info += QString("\n\tget_splined_data: using updated pregenerated! : stroke_id:%2").arg(stroke_id);
+
+						int diff = set_time_start_diff;
+						splined_data = *p_splined_data_tmp;
+						for (int id = 0; id <= p_splined_data_tmp->size(); id++)
+						{
+							if (splined_data[id].device_speed != FredorchSplinePlanner::DEVICE_STOP_SPEED)
+							{
+								splined_data[id].expected_time_to_action_start += diff;
+								splined_data[id].expected_time_to_action_end += diff;
+							}
+							else
+							{
+								splined_data[id].expected_time_to_action_start += diff;
+								int res_hold_dur = splined_data[id].expected_time_to_action_end - splined_data[id].expected_time_to_action_start;
+								if (res_hold_dur >= g_min_plateau_result_ms)
+								{
+									break;
+								}
+								else
+								{
+									diff = g_min_plateau_result_ms - res_hold_dur;
+									splined_data[id].expected_time_to_action_end += diff;
+								}
+							}
+						}
+					}
+					else
+					{
+						QString error_details;
+						if (!generate_fredorch_splined_funscript(ffd, ffd.strokes_info[stroke_id].stroke_begin_id,
+							set_time,
+							set_device_pos,
+							ffd.strokes_info[stroke_id].stroke_end_id,
+							fd, prev_max_device_pos, 1,
+							g_max_segments, g_max_segments_between_plateaus, g_min_move_duration_near_plateau_planned_ms, g_min_plateau_planned_ms, g_min_stroke_duration_result_ms, g_max_hold_zone_epsilon, g_min_segment_duration_forward_ms, g_min_segment_duration_backward_ms, splined_data, &error_details))
+						{
+							pause_run(QString("get_splined_data: generate_fredorch_splined_funscript failed: %1 : stroke_id:%2")
+								.arg(get_cur_video_pos_str())
+								.arg(stroke_id) + "\n----------\n" + error_details + "----------\n");
+							return false;
+						}
+						add_info += formatString(error_details);
+					}
+				}
+
+				if (max_device_pos_changed)
+				{
+					if (get_splines.joinable())
+					{
+						get_splines.request_stop();
+						get_splines.join();
+					}
+					splines_storage.last_ready_idx_ = stroke_id;
+					get_splines = start_splines_worker(splines_storage.last_ready_idx_ + 1);
+				}
+
+				return true;
+			};
+
 			while (cur_run_stroke_id < ffd.strokes_info.size())
 			{
 				// if initial start
@@ -8089,48 +8796,51 @@ void run_fredorch_funscript()
 					stroke_end_id = ffd.strokes_info[cur_plan_stroke_id].stroke_end_id;
 
 					double delta_pos = (double)(ffd.funscript_data[ffd.strokes_info[cur_plan_stroke_id].stroke_end_id].second -
-						ffd.funscript_data[ffd.strokes_info[cur_plan_stroke_id].stroke_begin_id].second) * g_max_device_pos / 100.0;
+						ffd.funscript_data[ffd.strokes_info[cur_plan_stroke_id].stroke_begin_id].second) * prev_max_device_pos / 100.0;
 					double dur = (double)(ffd.funscript_data[ffd.strokes_info[cur_plan_stroke_id].stroke_end_id].first -
 						ffd.funscript_data[ffd.strokes_info[cur_plan_stroke_id].stroke_begin_id].first);
 					corr = phase_corrector.base_bias(delta_pos, dur);
 
 					add_info += QString("\n\t"
-						"cur_plan_stroke_id:%1 stroke_funscript_begin_time:%2 stroke_funscript_end_time:%3 "
-						"delta_pos:%4 dur:%5 corr:%6")
+						"cur_plan_stroke_id:%1 cur_video_pos:%2 stroke_funscript_begin_time:%3 stroke_funscript_end_time:%4 "
+						"dev_req_start_pos_mm:%5 cur_pos_aligned_mm:%6 cur_pos_mm:%7 pos_diff_mm:%8 zero_pos_mm:%9 dur:%10 delta_pos:%11 corr:%12")
 						.arg(cur_plan_stroke_id)
+						.arg(VideoTimeToStr(cur_video_pos).c_str())
 						.arg(VideoTimeToStr(ffd.funscript_data[ffd.strokes_info[cur_plan_stroke_id].stroke_begin_id].first).c_str())
 						.arg(VideoTimeToStr(ffd.funscript_data[ffd.strokes_info[cur_plan_stroke_id].stroke_end_id].first).c_str())
-						.arg(delta_pos)
+						.arg(dev_req_start_pos_mm)
+						.arg(cur_pos + zero_pos_mm)
+						.arg(cur_pos)
+						.arg(cur_pos + zero_pos_mm - dev_req_start_pos_mm)
+						.arg(zero_pos_mm)
 						.arg(dur)
+						.arg(delta_pos)
 						.arg(corr);
 
-					if ((int)((double)(ffd.funscript_data[stroke_begin_id].first + g_funscript_time_shift_ms - cur_video_pos) / g_video_player_status.rate) >
+					add_info += QString("\n\tgenerate_fredorch_splined_funscript started : %1")
+						.arg(get_cur_video_pos_str());
+					if ((int)((double)(ffd.funscript_data[stroke_begin_id].first - get_shifted_video_pos(cur_video_pos)) / g_video_player_status.rate) >
 						g_fredorch_start_delay)
 					{
-						start_info += QString("\n\trequested target_duration for splined:%1").arg(
+						add_info += QString("\n\trequested target_duration for splined:%1").arg(
 							ffd.funscript_data[ffd.strokes_info[cur_plan_stroke_id].stroke_end_id].first -
 							(ffd.funscript_data[ffd.strokes_info[cur_plan_stroke_id].stroke_begin_id].first + corr));
-						if (!generate_fredorch_splined_funscript(ffd, ffd.strokes_info[cur_plan_stroke_id].stroke_begin_id,
-							ffd.funscript_data[ffd.strokes_info[cur_plan_stroke_id].stroke_begin_id].first + corr, fd, g_max_device_pos, 1,
-							g_num_splines, g_min_move_duration_near_plateau_ms, g_min_plateau_ms, g_max_hold_zone_epsilon, splined_data, &start_info))
+
+						if (!get_splined_data(cur_plan_stroke_id, ffd.funscript_data[ffd.strokes_info[cur_plan_stroke_id].stroke_begin_id].first + corr))
 						{
+							pause_run("get_splined_data(...) failed");
 							results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
 							break;
 						}
 					}
 					else
 					{
-						start_info += QString("\n\trequested target_duration for splined:%1").arg(
-							ffd.funscript_data[ffd.strokes_info[cur_plan_stroke_id].stroke_end_id].first -
-							(cur_video_pos - g_funscript_time_shift_ms + g_fredorch_start_delay + corr));
-						if (!generate_fredorch_splined_funscript(ffd, ffd.strokes_info[cur_plan_stroke_id].stroke_begin_id,
-							cur_video_pos - g_funscript_time_shift_ms + g_fredorch_start_delay + corr, fd, g_max_device_pos, 1,
-							g_num_splines, g_min_move_duration_near_plateau_ms, g_min_plateau_ms, g_max_hold_zone_epsilon, splined_data, &start_info))
-						{
-							results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
-							break;
-						}
+						pause_run("(ffd.funscript_data[stroke_begin_id].first - get_shifted_video_pos(cur_video_pos)) / g_video_player_status.rate) <= g_fredorch_start_delay");
+						results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
+						break;
 					}
+					add_info += QString("\n\tgenerate_fredorch_splined_funscript finished : %1")
+						.arg(get_cur_video_pos_str());
 					cur_spline_id = 0;
 
 					start_to_run_video_time = ffd.funscript_data[stroke_begin_id].first;
@@ -8146,7 +8856,7 @@ void run_fredorch_funscript()
 
 					if (splined_data[cur_spline_id].device_speed == FredorchSplinePlanner::DEVICE_STOP_SPEED)
 					{
-						error_msg(QString("There is sequence of hold zones which wasn't merged in cur_run_stroke_id:%1").arg(cur_run_stroke_id));
+						pause_run(QString("There is sequence of hold zones which wasn't merged in cur_run_stroke_id:%1").arg(cur_run_stroke_id));
 						results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
 						break;
 					}
@@ -8155,21 +8865,21 @@ void run_fredorch_funscript()
 
 					if (sub_splined_data.size() == 0)
 					{
-						error_msg(QString("Stroke is fully hold zone: cur_run_stroke_id:%1").arg(cur_run_stroke_id));
+						pause_run(QString("Stroke is fully hold zone: cur_run_stroke_id:%1").arg(cur_run_stroke_id));
 						results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
 						break;
 					}
 
-					if (sub_splined_data.size() > g_num_splines)
+					if (sub_splined_data.size() > g_max_segments)
 					{
-						error_msg("Wrong number of splines");
+						pause_run("Wrong number of splines");
 						results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
 						break;
 					}
 
 					if (cur_spline_id + sub_splined_data.size() < splined_data.size() && hold_zone_spline_id == -1)
 					{
-						error_msg("cur_spline_id + sub_splined_data.size() < splined_data.size() && hold_zone_spline_id == -1");
+						pause_run("cur_spline_id + sub_splined_data.size() < splined_data.size() && hold_zone_spline_id == -1");
 						results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
 						break;
 					}
@@ -8181,35 +8891,68 @@ void run_fredorch_funscript()
 
 					if (!get_fredorch_move_steps_info(sub_splined_data, g_fredorch_slots_info, fmsi))
 					{
+						pause_run("tget_fredorch_move_steps_info(...) failed");
 						results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
 						break;
 					}
 					if (!make_move_to_with_fredorch_move_steps_info(fmsi, g_fredorch_slots_info, &add_info))
 					{
+						pause_run("make_move_to_with_fredorch_move_steps_info(...) failed");
 						results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
 						break;
 					}
 					g_pW->fredorch_LoopOn();
-					stroke_expected_end_ms[cur_plan_stroke_id] = splined_data[splined_data.size() - 1].expected_time_to_action_end;
+
+					stroke_splined_data[cur_plan_stroke_id] = splined_data;
+					stroke_expected_start_ms[cur_plan_stroke_id] = splined_data.front().expected_time_to_action_start;
+					stroke_expected_end_ms[cur_plan_stroke_id] = splined_data.back().expected_time_to_action_end;
+
+					dev_req_start_pos = FredorchSplinePlanner::devPosForSecond(fd.positions_data, ffd.funscript_data[ffd.strokes_info[cur_plan_stroke_id].stroke_begin_id].second, prev_max_device_pos);
+					dev_req_start_pos_mm = FredorchSplinePlanner::mmForDevPos(fd.positions_data, dev_req_start_pos);
+					stroke_expected_start_pos_mm[cur_plan_stroke_id] = dev_req_start_pos_mm;
+					stroke_expected_end_pos_mm[cur_plan_stroke_id] = FredorchSplinePlanner::mmForDevPos(fd.positions_data, splined_data.back().device_pos);
+
 					all_splined_data.insert(all_splined_data.end(), splined_data.begin(), splined_data.end());
 
-					while (
-						g_video_player_status.is_paused ||
-						((int)((double)(start_to_run_video_time + g_funscript_time_shift_ms - cur_video_pos) / g_video_player_status.rate) >
-							g_fredorch_start_delay) && position_was_aligned)
 					{
-						g_video_player_status = g_threaded_player_status.getLatestState();
+						g_video_player_status = g_threaded_player_status.make_video_player_status();
 						get_cur_video_pos(g_video_player_status, cur_time, cur_video_pos);
 						g_actual_video_pos = cur_video_pos;
 						start_time = cur_time;
 						start_video_pos = cur_video_pos;
+						prev_cur_video_pos = cur_video_pos;
+
+						if (!g_video_player_status.is_paused || (get_shifted_video_pos(cur_video_pos) != search_video_pos))
+						{
+							pause_run("!g_video_player_status.is_paused || (get_shifted_video_pos(cur_video_pos) != search_video_pos)");
+							results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
+							break;
+						}
+					}
+					int _start_video_pos = start_video_pos;
+
+					show_msg(QString("Ready to go!\n%1").arg(get_add_msg_data()), 5000, MessageType::Always, g_modify_funscript);
+
+					while (
+						g_video_player_status.is_paused ||
+						((int)((double)(start_to_run_video_time - get_shifted_video_pos(cur_video_pos)) / g_video_player_status.rate) >
+							g_fredorch_start_delay) && position_was_aligned)
+					{
+						g_video_player_status = g_threaded_player_status.make_video_player_status();
+						get_cur_video_pos(g_video_player_status, cur_time, cur_video_pos);
+						g_actual_video_pos = cur_video_pos;
+						start_time = cur_time;
+						start_video_pos = cur_video_pos;
+						prev_cur_video_pos = cur_video_pos;
 
 						if (g_stop_run || g_pause || g_video_freezed || g_was_change_in_use_modify_funscript_functions ||
 							(last_play_video_filepath != g_video_player_status.video_filepath) ||
-							(cur_video_pos < search_video_pos) || (prev_rate != g_video_player_status.rate) ||
-							(g_video_player_status.is_paused && g_update) ||
-							(g_video_player_status.is_paused && (cur_video_pos - search_video_pos >= 1000)) ||
-							(g_is_video_player_time_in_milliseconds && !video_was_paused && g_video_player_status.is_paused))
+							(prev_rate != g_video_player_status.rate) ||
+							(cur_video_pos < _start_video_pos) ||
+							(get_shifted_video_pos(cur_video_pos) - start_to_run_video_time > 100) ||
+							(g_video_player_status.is_paused && (get_shifted_video_pos(cur_video_pos) != search_video_pos)) ||
+							(prev_max_device_pos != g_max_device_pos)
+							)
 						{
 							break;
 						}
@@ -8220,20 +8963,46 @@ void run_fredorch_funscript()
 						}
 					}
 
-					add_info += QString("\n\tInitial target cur_plan_stroke_id:%1 dstart_time_cur_vs_stroke_begin:%2")
-						.arg(cur_plan_stroke_id)
-						.arg(cur_video_pos - (start_to_run_video_time + g_funscript_time_shift_ms));
-
 					if (g_stop_run || g_pause || g_video_freezed || g_was_change_in_use_modify_funscript_functions ||
 						(last_play_video_filepath != g_video_player_status.video_filepath) ||
-						(cur_video_pos < search_video_pos) || (prev_rate != g_video_player_status.rate) ||
-						(g_video_player_status.is_paused && g_update) ||
-						(g_video_player_status.is_paused && (cur_video_pos - search_video_pos >= 1000)) ||
-						(g_is_video_player_time_in_milliseconds && !video_was_paused && g_video_player_status.is_paused))
+						(prev_rate != g_video_player_status.rate) ||
+						(cur_video_pos < _start_video_pos) ||
+						(get_shifted_video_pos(cur_video_pos) - start_to_run_video_time > 100) ||
+						(g_video_player_status.is_paused && (get_shifted_video_pos(cur_video_pos) != search_video_pos)) ||
+						(prev_max_device_pos != g_max_device_pos)
+						)
 					{
+						if (cur_video_pos < _start_video_pos)
+						{
+							pause_run("cur_video_pos < _start_video_pos");
+						}
+						else if (get_shifted_video_pos(cur_video_pos) - start_to_run_video_time > 100)
+						{
+							pause_run(QString("get_shifted_video_pos(cur_video_pos:%1):%2 - start_to_run_video_time:%3 > 100")
+							.arg(cur_video_pos)
+							.arg(get_shifted_video_pos(cur_video_pos))
+							.arg(start_to_run_video_time));
+						}
+						else if (g_video_player_status.is_paused && (get_shifted_video_pos(cur_video_pos) != search_video_pos))
+						{
+							pause_run("g_video_player_status.is_paused && (get_shifted_video_pos(cur_video_pos) != search_video_pos)");
+						}
+						else if (prev_max_device_pos != g_max_device_pos)
+						{
+							pause_run(QString("max_device_pos:%1 changed").arg(g_max_device_pos));
+						}
+						else
+						{
+							pause_run("g_stop_run || g_pause || g_video_freezed || g_was_change_in_use_modify_funscript_functions || (last_play_video_filepath != g_video_player_status.video_filepath) || (prev_rate != g_video_player_status.rate)");
+						}
+
 						results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
 						break;
 					}
+
+					add_info += QString("\n\tInitial target cur_plan_stroke_id:%1 dstart_time_cur_vs_stroke_begin_time:%2")
+						.arg(cur_plan_stroke_id)
+						.arg(cur_video_pos - start_to_run_video_time);
 
 					add_info += QString("\n\tstart! : %1").arg(get_cur_video_pos_str());
 					qDebug().noquote() << "run_fredorch_funscript: start!";
@@ -8246,6 +9015,8 @@ void run_fredorch_funscript()
 					}
 					cur_run_stroke_id = cur_plan_stroke_id;
 
+					g_threaded_player_status.start(g_video_player_status, 250);
+
 					g_runing_funscript_fredorch = true;
 
 					add_info += QString("\n\tcur_video_time:%1 after wait for video run").arg(VideoTimeToStr(cur_video_pos).c_str());
@@ -8254,7 +9025,7 @@ void run_fredorch_funscript()
 					FredorchFramesData::clear();
 					if (!get_fredorch_next_frame_and_cur_direction(capture, frame, cur_pos, msec_video_cur_pos, cur_dir))
 					{
-						error_msg("get_fredorch_next_frame_and_cur_direction(...) failed");
+						pause_run("get_fredorch_next_frame_and_cur_direction(...) failed");
 						results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
 						break;
 					}
@@ -8262,7 +9033,7 @@ void run_fredorch_funscript()
 					{
 						__int64 start_time_in_ms = (start_time.QuadPart * (__int64)1000) / Frequency.QuadPart;
 						__int64 frame_time_in_ms = g_delta_frame_read_time_vs_video_time + msec_video_cur_pos - g_webcam_end_to_end_latency;
-						int frame_video_pos = start_video_pos + (int)((double)(frame_time_in_ms - start_time_in_ms) * g_video_player_status.rate);
+						frame_video_pos = start_video_pos + (int)((double)(frame_time_in_ms - start_time_in_ms) * g_video_player_status.rate);
 						frames_data_history.push_back({ cur_pos, frame_video_pos });
 					}
 
@@ -8277,6 +9048,7 @@ void run_fredorch_funscript()
 
 				if (!make_stop_checks())
 				{
+					results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
 					break;
 				}
 
@@ -8307,18 +9079,18 @@ void run_fredorch_funscript()
 				{
 					if (sub_splined_data.front().expected_time_to_action_start == -1)
 					{
-						error_msg(QString("sub_splined_data.front().expected_time_to_action_start == -1"));
+						pause_run(QString("sub_splined_data.front().expected_time_to_action_start == -1"));
 						results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
 						break;
 					}
 
 					int sub_spline_duration = cur_run_sub_splined_expected_time_to_action_end - cur_run_sub_splined_expected_time_to_action_start;
 					add_info += QString("\n\tsub_spline_duration : %1").arg(sub_spline_duration);
-					if (sub_spline_duration < 0 || sub_spline_duration < g_min_move_duration_near_plateau_ms)
+					if (sub_spline_duration < 0 || sub_spline_duration < g_min_move_duration_near_plateau_planned_ms)
 					{
-						error_msg(QString("sub_spline_duration : %1 : hold_zone_duration < 0 || hold_zone_duration < g_min_move_duration_near_plateau_ms:%2")
+						pause_run(QString("sub_spline_duration : %1 : hold_zone_duration < 0 || hold_zone_duration < g_min_move_duration_near_plateau_planned_ms:%2")
 							.arg(sub_spline_duration)
-							.arg(g_min_move_duration_near_plateau_ms));
+							.arg(g_min_move_duration_near_plateau_planned_ms));
 						results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
 						break;
 					}
@@ -8343,7 +9115,7 @@ void run_fredorch_funscript()
 					{
 						if (hold_zone_spline_id + 1 < splined_data.size())
 						{
-							error_msg("sub_splined_data.size() == 0 when hold_zone_spline_id + 1 < splined_data.size()");
+							pause_run("sub_splined_data.size() == 0 when hold_zone_spline_id + 1 < splined_data.size()");
 							results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
 							break;
 						}
@@ -8351,25 +9123,20 @@ void run_fredorch_funscript()
 				}
 				else
 				{
-					if (cur_spline_id + sub_splined_data.size() < splined_data.size())
+					if (sub_splined_data.size() > 0 && cur_spline_id + sub_splined_data.size() < splined_data.size())
 					{
-						error_msg("1: cur_spline_id + sub_splined_data.size() < splined_data.size()");
+						pause_run("1: cur_spline_id + sub_splined_data.size() < splined_data.size()");
 						results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
 						break;
 					}
 					sub_splined_data.clear();
 				}
 
-				if (sub_splined_data.size() == 0)
+				if ((sub_splined_data.size() == 0) && (cur_plan_stroke_id < ffd.strokes_info.size() - 1))
 				{
 					add_info += QString("\n\tnext move is new direction : %1").arg(get_cur_video_pos_str());
 					qDebug().noquote() << "run_fredorch_funscript: next move is new direction";
 					cur_plan_stroke_id++;
-
-					if (cur_plan_stroke_id >= ffd.strokes_info.size())
-					{
-						break;
-					}
 
 					stroke_begin_id = ffd.strokes_info[cur_plan_stroke_id].stroke_begin_id;
 					stroke_end_id = ffd.strokes_info[cur_plan_stroke_id].stroke_end_id;
@@ -8380,96 +9147,172 @@ void run_fredorch_funscript()
 						.arg(VideoTimeToStr(ffd.funscript_data[ffd.strokes_info[cur_plan_stroke_id].stroke_end_id].first).c_str());
 
 					double next_delta_pos = (double)(ffd.funscript_data[ffd.strokes_info[cur_plan_stroke_id].stroke_end_id].second -
-						ffd.funscript_data[ffd.strokes_info[cur_plan_stroke_id].stroke_begin_id].second) * g_max_device_pos / 100.0;
+						ffd.funscript_data[ffd.strokes_info[cur_plan_stroke_id].stroke_begin_id].second) * prev_max_device_pos / 100.0;
 					double next_dur_ms = (double)(ffd.funscript_data[ffd.strokes_info[cur_plan_stroke_id].stroke_end_id].first -
 						stroke_expected_end_ms[cur_run_stroke_id]);
 
-					double finished_stroke_end_video_time_dif = 0;
+					double finished_stroke_expected_updated_end_video_time_dif = 0;
 
 					if (is_after_hold)
 					{
-						finished_stroke_end_video_time_dif = 0;
+						finished_stroke_expected_updated_end_video_time_dif = 0;
 					}
 					else
 					{
-						if (ffd.strokes_info[cur_run_stroke_id].stroke_dir != cur_dir)
+						if (cur_run_stroke_id < first_cur_stroke_id + 1)
 						{
-							error_msg(QString("ffd.strokes_info[cur_run_stroke_id:%1].stroke_dir != cur_dir:%2")
-							.arg(cur_run_stroke_id)
-							.arg(cur_dir));
-							results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
-							break;
-						}
-
-						TurnaroundPeak peak;
-						peak = find_turnaround_peak(frames_data_history, ffd.strokes_info[cur_run_stroke_id].stroke_dir);
-						if (!peak.detected)
-						{
-							error_msg("find_turnaround_peak(...) failed");
-							results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
-							break;
-						}
-						if (cur_run_stroke_id <= 0)
-						{
-							error_msg("cur_run_stroke_id <= 0");
-							results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
-							break;
-						}
-						if (!stroke_expected_end_ms.contains(cur_run_stroke_id))
-						{
-							error_msg("!stroke_expected_end_ms.contains(cur_run_stroke_id)");
+							pause_run("cur_run_stroke_id < first_cur_stroke_id + 1");
 							results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
 							break;
 						}
 						if (!stroke_expected_end_ms.contains(cur_run_stroke_id - 1))
 						{
-							error_msg("!stroke_expected_end_ms.contains(cur_run_stroke_id - 1)");
+							pause_run("!stroke_expected_end_ms.contains(cur_run_stroke_id - 1)");
+							results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
+							break;
+						}
+						if (!stroke_expected_start_ms.contains(cur_run_stroke_id - 1))
+						{
+							pause_run("!stroke_expected_start_ms.contains(cur_run_stroke_id - 1)");
+							results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
+							break;
+						}
+						if (!stroke_updated_expected_end_ms.contains(cur_run_stroke_id - 1))
+						{
+							pause_run("!stroke_updated_expected_end_ms.contains(cur_run_stroke_id - 1)");
+							results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
+							break;
+						}
+						if (!stroke_splined_data.contains(cur_run_stroke_id - 1))
+						{
+							pause_run("!stroke_splined_data.contains(cur_run_stroke_id - 1)");
 							results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
 							break;
 						}
 
-						int finished_stroke_end_video_time_min = peak.min_peak_time_ms;
-						int finished_stroke_end_video_time_max = peak.max_peak_time_ms;
+						{
+							TurnaroundPeak peak;
+							add_info += QString("\n\tSearching TurnaroundPeak ... : %1 : for stroke end with id:%2 stroke_expected_end_ms:%3 stroke_updated_expected_end_ms:%4 stroke_expected_start_ms:%5")
+								.arg(get_cur_video_pos_str())
+								.arg(cur_run_stroke_id - 1)
+								.arg(VideoTimeToStr(stroke_expected_end_ms[cur_run_stroke_id - 1]).c_str())
+								.arg(VideoTimeToStr(stroke_updated_expected_end_ms[cur_run_stroke_id - 1]).c_str())
+								.arg(VideoTimeToStr(stroke_expected_start_ms[cur_run_stroke_id - 1]).c_str());
+							peak = find_turnaround_peak(frames_data_history, ffd.strokes_info[cur_run_stroke_id].stroke_dir, stroke_expected_end_ms[cur_run_stroke_id - 1], (stroke_expected_end_ms[cur_run_stroke_id - 1] - stroke_expected_start_ms[cur_run_stroke_id - 1]) / 2, &add_info);
+							if (!peak.detected)
+							{
+								pause_run("find_turnaround_peak(...) failed");
+								results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
+								break;
+							}
+
+							double min_pos_diff = g_find_turnaround_peak_noise_threshold;
+							/*double min_pos_diff = 0.0;
+							if (stroke_splined_data[cur_run_stroke_id - 1].back().device_speed == 0)
+							{
+								min_pos_diff = 1.0;
+							}*/
+
+							if  ((ffd.strokes_info[cur_run_stroke_id].stroke_dir == forward) ? peak.pos < cur_pos - min_pos_diff : peak.pos > cur_pos + min_pos_diff)
+							{
+								int old_val = stroke_updated_expected_end_ms[cur_run_stroke_id - 1];
+								stroke_updated_expected_end_ms[cur_run_stroke_id - 1] = get_shifted_video_pos((peak.min_peak_time_ms + peak.max_peak_time_ms) / 2);
+								add_info += QString("\n\tit looks real peak found : %1 : stroke_updated_expected_end_ms=peak.time_ms: %2=>%3")
+									.arg(get_cur_video_pos_str())
+									.arg(old_val)
+									.arg(stroke_updated_expected_end_ms[cur_run_stroke_id - 1]);
+							}
+							/*else
+							{
+								double peak_pos_aligned = peak.pos - zero_pos_mm;
+								double segment_start_pos_mm = stroke_expected_start_pos_mm[cur_run_stroke_id - 1];
+								double segment_end_pos_mm;
+								int prev_run_stroke_expected_end_time_ms = stroke_expected_end_ms[cur_run_stroke_id - 1];
+								int related_peak_pos_ms = prev_run_stroke_expected_end_time_ms;
+
+								add_info += QString("\n\tcur pos aligned : %1 : peak_pos_aligned:%2 peak_pos:%3 cur_pos:%4 updated zero_pos_mm:%5 stroke_expected_start_pos_mm:%6 stroke_expected_end_pos_mm:%7")
+									.arg(get_cur_video_pos_str())
+									.arg(peak_pos_aligned)
+									.arg(peak.pos)
+									.arg(cur_pos)
+									.arg(zero_pos_mm)
+									.arg(stroke_expected_start_pos_mm[cur_run_stroke_id - 1])
+									.arg(stroke_expected_end_pos_mm[cur_run_stroke_id - 1]);
+
+								for (auto& fsd : stroke_splined_data[cur_run_stroke_id - 1])
+								{
+									segment_end_pos_mm = FredorchSplinePlanner::mmForDevPos(fd.positions_data, fsd.device_pos);
+
+									if ((peak_pos_aligned >= min(segment_start_pos_mm, segment_end_pos_mm)) &&
+										(peak_pos_aligned <= max(segment_start_pos_mm, segment_end_pos_mm)))
+									{
+										related_peak_pos_ms = fsd.expected_time_to_action_start +
+											(int)(((double)(fsd.expected_time_to_action_end - fsd.expected_time_to_action_start) *
+												(peak_pos_aligned - segment_start_pos_mm)) /
+												(segment_end_pos_mm - segment_start_pos_mm));
+										break;
+									}
+
+									segment_start_pos_mm = segment_end_pos_mm;
+								}
+
+								int peak_frame_video_pos = peak.max_peak_time_ms;
+								int prev_run_stroke_updated_expected_end_time_ms = peak_frame_video_pos + (prev_run_stroke_expected_end_time_ms - related_peak_pos_ms);
+								stroke_updated_expected_end_ms[cur_run_stroke_id - 1] = prev_run_stroke_updated_expected_end_time_ms;
+
+								int prev_run_stroke_end_expected_video_time_dif = prev_run_stroke_updated_expected_end_time_ms -
+									prev_run_stroke_expected_end_time_ms;
+
+								add_info += QString(
+									"\n\tprev run stroke expected video time end : %1 : prev_run_stroke_id:%2 prev_run_stroke_end_expected_video_time_dif:%3 prev_run_stroke_updated_expected_end_time_ms:%4"
+									"\n\tprev_run_stroke_expected_end_time_ms:%5 peak_frame_video_pos:%6")
+									.arg(get_cur_video_pos_str())
+									.arg(cur_run_stroke_id - 1)
+									.arg(prev_run_stroke_end_expected_video_time_dif)
+									.arg(VideoTimeToStr(prev_run_stroke_updated_expected_end_time_ms).c_str())
+									.arg(VideoTimeToStr(prev_run_stroke_expected_end_time_ms).c_str())
+									.arg(VideoTimeToStr(peak_frame_video_pos).c_str());
+
+								if (std::abs(prev_run_stroke_end_expected_video_time_dif) > g_max_finished_stroke_end_video_time_dif_ms)
+								{
+									pause_run(QString("prev_run_stroke_id:%1 abs(prev_run_stroke_end_expected_video_time_dif:%2) > g_max_finished_stroke_end_video_time_dif_ms: %3")
+										.arg(cur_run_stroke_id - 1)
+										.arg(prev_run_stroke_end_expected_video_time_dif)
+										.arg(g_max_finished_stroke_end_video_time_dif_ms));
+									results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
+									break;
+								}
+							}*/
+						}
+
+						int finished_stroke_expected_updated_end_video_time = stroke_updated_expected_end_ms[cur_run_stroke_id - 1];
 						int finished_stroke_expected_end_video_time = stroke_expected_end_ms[cur_run_stroke_id - 1];
 						int finished_stroke_funscript_end_video_time = ffd.funscript_data[ffd.strokes_info[cur_run_stroke_id - 1].stroke_end_id].first;
 
-						finished_stroke_end_video_time_dif = ((finished_stroke_end_video_time_min + finished_stroke_end_video_time_max) / 2)  -
+						finished_stroke_expected_updated_end_video_time_dif = finished_stroke_expected_updated_end_video_time -
 							finished_stroke_expected_end_video_time;
 
-						/*if (finished_stroke_end_video_time_max < finished_stroke_expected_end_video_time)
-						{
-							finished_stroke_end_video_time_dif = finished_stroke_end_video_time_max - finished_stroke_expected_end_video_time;
-						}
-						else if (finished_stroke_end_video_time_min > finished_stroke_expected_end_video_time)
-						{
-							finished_stroke_end_video_time_dif = finished_stroke_end_video_time_min - finished_stroke_expected_end_video_time;
-						}
-						else
-						{
-							finished_stroke_end_video_time_dif = 0;
-						}*/
-
 						add_info += QString(
-							"\n\tfinished_stroke_id:%1 finished_stroke_end_video_time_dif:%2 finished_stroke_end_video_time_min:%3 finished_stroke_end_video_time_max:%4"
-							"\n\tfinished_stroke_expected_end_video_time:%5 finished_stroke_funscript_end_video_time:%6")
+							"\n\tfinished_stroke_id:%1 finished_stroke_expected_updated_end_video_time_dif:%2"
+							"\n\tfinished_stroke_expected_updated_end_video_time:%3 finished_stroke_expected_end_video_time:%4 finished_stroke_funscript_end_video_time:%5")
 							.arg(cur_run_stroke_id - 1)
-							.arg(finished_stroke_end_video_time_dif)
-							.arg(VideoTimeToStr(finished_stroke_end_video_time_min).c_str())
-							.arg(VideoTimeToStr(finished_stroke_end_video_time_max).c_str())
+							.arg(finished_stroke_expected_updated_end_video_time_dif)
+							.arg(VideoTimeToStr(finished_stroke_expected_updated_end_video_time).c_str())
 							.arg(VideoTimeToStr(finished_stroke_expected_end_video_time).c_str())
 							.arg(VideoTimeToStr(finished_stroke_funscript_end_video_time).c_str());
 
-						if (std::abs(finished_stroke_end_video_time_dif) > 500)
+						if (std::abs(finished_stroke_expected_updated_end_video_time_dif) > g_max_finished_stroke_end_video_time_dif_ms)
 						{
-							error_msg(QString("stroke_id:%1 abs(finished_stroke_end_video_time_dif:%2) > 500")
+							pause_run(QString("stroke_id:%1 abs(finished_stroke_expected_updated_end_video_time_dif:%2) > g_max_finished_stroke_end_video_time_dif_ms: %3")
 								.arg(cur_run_stroke_id - 1)
-								.arg(finished_stroke_end_video_time_dif));
+								.arg(finished_stroke_expected_updated_end_video_time_dif)
+								.arg(g_max_finished_stroke_end_video_time_dif_ms));
 							results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
 							break;
 						}
 					}
 
-					double corr = phase_corrector.get_corr(cur_plan_stroke_id, finished_stroke_end_video_time_dif, next_delta_pos, next_dur_ms);
+					double corr = phase_corrector.get_corr(cur_plan_stroke_id, finished_stroke_expected_updated_end_video_time_dif, next_delta_pos, next_dur_ms);
 
 					add_info += QString("\n\tplan_stroke_id:%1 plan_stroke_funscript_start_video_time:%2 plan_stroke_planed_start_video_time:%3 corr:%4")
 						.arg(cur_plan_stroke_id)
@@ -8483,13 +9326,16 @@ void run_fredorch_funscript()
 							(stroke_expected_end_ms[cur_run_stroke_id] + corr))
 						.arg(ffd.funscript_data[ffd.strokes_info[cur_plan_stroke_id].stroke_end_id].first -
 							ffd.funscript_data[ffd.strokes_info[cur_plan_stroke_id].stroke_begin_id].first);
-					if (!generate_fredorch_splined_funscript(ffd, ffd.strokes_info[cur_plan_stroke_id].stroke_begin_id,
-						stroke_expected_end_ms[cur_run_stroke_id] + corr,
-						fd, g_max_device_pos, 1, g_num_splines, g_min_move_duration_near_plateau_ms, g_min_plateau_ms, g_max_hold_zone_epsilon, splined_data, &add_info))
+
+					add_info += QString("\n\tgenerate_fredorch_splined_funscript started : %1")
+						.arg(get_cur_video_pos_str());
+					if (!get_splined_data(cur_plan_stroke_id, stroke_expected_end_ms[cur_run_stroke_id] + corr))
 					{
 						results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
 						break;
 					}
+					add_info += QString("\n\tgenerate_fredorch_splined_funscript finished : %1")
+						.arg(get_cur_video_pos_str());
 					cur_spline_id = 0;
 
 					hold_zone_spline_id = get_hold_zone_spline_id(splined_data, cur_spline_id);
@@ -8516,7 +9362,7 @@ void run_fredorch_funscript()
 
 					if (splined_data[cur_spline_id].device_speed == FredorchSplinePlanner::DEVICE_STOP_SPEED)
 					{
-						error_msg(QString("There is sequence of hold zones which wasn't merged in cur_run_stroke_id:%1").arg(cur_run_stroke_id));
+						pause_run(QString("There is sequence of hold zones which wasn't merged in cur_run_stroke_id:%1").arg(cur_run_stroke_id));
 						results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
 						break;
 					}
@@ -8525,27 +9371,32 @@ void run_fredorch_funscript()
 
 					if (sub_splined_data.size() == 0)
 					{
-						error_msg(QString("Stroke is fully hold zone: cur_run_stroke_id:%1").arg(cur_run_stroke_id));
+						pause_run(QString("Stroke is fully hold zone: cur_run_stroke_id:%1").arg(cur_run_stroke_id));
 						results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
 						break;
 					}
 
-					stroke_expected_end_ms[cur_plan_stroke_id] = splined_data[splined_data.size() - 1].expected_time_to_action_end;
+					stroke_splined_data[cur_plan_stroke_id] = splined_data;
+					stroke_expected_start_ms[cur_plan_stroke_id] = splined_data.front().expected_time_to_action_start;
+					stroke_expected_end_ms[cur_plan_stroke_id] = splined_data.back().expected_time_to_action_end;
+
+					if (!stroke_splined_data.contains(cur_plan_stroke_id - 1))
+					{
+						pause_run("!stroke_splined_data.contains(cur_plan_stroke_id - 1)");
+						results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
+						break;
+					}
+					dev_req_start_pos = stroke_splined_data[cur_plan_stroke_id - 1].back().device_pos;
+					dev_req_start_pos_mm = FredorchSplinePlanner::mmForDevPos(fd.positions_data, dev_req_start_pos);
+					stroke_expected_start_pos_mm[cur_plan_stroke_id] = dev_req_start_pos_mm;
+					stroke_expected_end_pos_mm[cur_plan_stroke_id] = FredorchSplinePlanner::mmForDevPos(fd.positions_data, splined_data.back().device_pos);
+
 					all_splined_data.insert(all_splined_data.end(), splined_data.begin(), splined_data.end());
 				}
 
 				// current move doesn't end with hold zone
-				if (start_to_run_video_time == -1)
+				if ((start_to_run_video_time == -1) && (sub_splined_data.size() != 0))
 				{
-					//// temporal
-					//if (cur_plan_stroke_id == 1)
-					//{
-					//	std::this_thread::sleep_for(std::chrono::milliseconds(10000));
-					//	g_stop_run = true;
-					//	results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
-					//	break;
-					//}
-
 					add_info += QString("\n\tsending data for next move with cur_plan_stroke_id:%1 : %2")
 						.arg(cur_plan_stroke_id)
 						.arg(get_cur_video_pos_str());
@@ -8571,22 +9422,22 @@ void run_fredorch_funscript()
 
 					if (!get_fredorch_clean_steps_info_befor_hold_zone(g_fredorch_slots_info, fmsi))
 					{
-						error_msg("get_fredorch_clean_steps_info_befor_hold_zone(...) failed");
+						pause_run("get_fredorch_clean_steps_info_befor_hold_zone(...) failed");
 						results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
 						break;
 					}
 					if (!make_move_to_with_fredorch_move_steps_info(fmsi, g_fredorch_slots_info, &add_info))
 					{
-						error_msg("make_move_to_with_fredorch_move_steps_info(...) failed");
+						pause_run("make_move_to_with_fredorch_move_steps_info(...) failed");
 						results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
 						break;
 					}
 
 					int hold_zone_duration = start_to_run_video_time - cur_run_sub_splined_expected_time_to_action_end;
 					add_info += QString("\n\thold zone duration : %1").arg(hold_zone_duration);
-					if (hold_zone_duration < 0 || hold_zone_duration < g_min_plateau_ms - 70)
+					if (hold_zone_duration < 0 || hold_zone_duration < g_min_plateau_result_ms)
 					{
-						error_msg(QString("hold zone duration : %1 : hold_zone_duration < 0 || hold_zone_duration < g_min_plateau_ms - 70").arg(hold_zone_duration));
+						pause_run(QString("hold_zone_duration:%1 : hold_zone_duration < 0 || hold_zone_duration < g_min_plateau_result_ms").arg(hold_zone_duration));
 						results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
 						break;
 					}
@@ -8596,16 +9447,18 @@ void run_fredorch_funscript()
 						.arg(VideoTimeToStr(cur_run_sub_splined_expected_time_to_action_end).c_str());
 					qDebug().noquote() << "run_fredorch_funscript: waiting hold zone start ...";
 
-					while ((int)((double)(cur_run_sub_splined_expected_time_to_action_end + g_funscript_time_shift_ms + g_delta_hold_wait - cur_video_pos) / g_video_player_status.rate) > 0)
+					while ((int)((double)(cur_run_sub_splined_expected_time_to_action_end + g_delta_move_end_wait - get_shifted_video_pos(cur_video_pos)) / g_video_player_status.rate) > 0)
 					{
 						if (!get_all_latest_states())
 						{
+							results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
 							break;
 						}
 					}
 
 					if (!make_stop_checks())
 					{
+						results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
 						break;
 					}
 
@@ -8614,53 +9467,68 @@ void run_fredorch_funscript()
 						.arg(VideoTimeToStr(cur_run_sub_splined_expected_time_to_action_end).c_str());
 					qDebug().noquote() << "run_fredorch_funscript: hold zone started";
 
-					/*if (!g_pW->fredorch_lastLoopCmdResult().confirmed)
+					if (sub_splined_data.size() > 0)
 					{
-						error_msg("g_pW->fredorch_lastLoopCmdResult().confirmed != true");
-						results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
-						break;
-					}
-					else
-					{
-						add_info += QString("\n\tg_pW->fredorch_lastLoopCmdResult().confirmed == true");
-					}*/
+						add_info += QString("\n\tsending data for next move with cur_plan_stroke_id:%1 : %2")
+							.arg(cur_plan_stroke_id)
+							.arg(get_cur_video_pos_str());
+						qDebug().noquote() << "run_fredorch_funscript: sending data for next move";
 
-					add_info += QString("\n\tsending data for next move with cur_plan_stroke_id:%1 : %2")
-						.arg(cur_plan_stroke_id)
-						.arg(get_cur_video_pos_str());
-					qDebug().noquote() << "run_fredorch_funscript: sending data for next move";
+						if (!get_fredorch_move_steps_info(sub_splined_data, g_fredorch_slots_info, fmsi, true))
+						{
+							pause_run("get_fredorch_move_steps_info(...) failed");
+							results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
+							break;
+						}
+						if (!make_move_to_with_fredorch_move_steps_info(fmsi, g_fredorch_slots_info, &add_info))
+						{
+							pause_run("make_move_to_with_fredorch_move_steps_info(...) failed");
+							results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
+							break;
+						}
 
-					if (!get_fredorch_move_steps_info(sub_splined_data, g_fredorch_slots_info, fmsi, true))
-					{
-						error_msg("get_fredorch_move_steps_info(...) failed");
-						results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
-						break;
+						cur_run_sub_splined_expected_time_to_action_start = sub_splined_data.front().expected_time_to_action_start;
+						cur_run_sub_splined_expected_time_to_action_end = sub_splined_data.back().expected_time_to_action_end;
 					}
-					if (!make_move_to_with_fredorch_move_steps_info(fmsi, g_fredorch_slots_info, &add_info))
+
+					if ((cur_run_stroke_id > first_cur_stroke_id) && (!stroke_peak_end.contains(cur_run_stroke_id - 1)))
 					{
-						error_msg("make_move_to_with_fredorch_move_steps_info(...) failed");
-						results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
-						break;
+						TurnaroundPeak peak;
+						peak = find_turnaround_peak(frames_data_history, ffd.strokes_info[cur_run_stroke_id].stroke_dir, stroke_expected_start_ms[cur_run_stroke_id], (stroke_expected_end_ms[cur_run_stroke_id - 1] - stroke_expected_start_ms[cur_run_stroke_id - 1]) / 2, &add_info);
+						if (!peak.detected)
+						{
+							pause_run("find_turnaround_peak(...) failed");
+							results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
+							break;
+						}
+						stroke_peak_end[cur_run_stroke_id - 1] = peak;
 					}
-					cur_run_sub_splined_expected_time_to_action_start = sub_splined_data.front().expected_time_to_action_start;
-					cur_run_sub_splined_expected_time_to_action_end = sub_splined_data.back().expected_time_to_action_end;
 
 					add_info += QString("\n\twaiting hold zone end ... : %1 : next_run_video_time:%2")
 						.arg(get_cur_video_pos_str())
 						.arg(VideoTimeToStr(start_to_run_video_time).c_str());
 					qDebug().noquote() << "run_fredorch_funscript: waiting hold zone end ...";
 
-					while ((int)((double)(start_to_run_video_time + g_funscript_time_shift_ms - cur_video_pos) / g_video_player_status.rate) >
+					int dt_wait = 0;
+					if (sub_splined_data.size() == 0)
+					{
+						// final stroke wait
+						dt_wait = g_delta_move_end_wait + dt_final_stroke_wait;
+					}
+
+					while ((int)((double)(start_to_run_video_time + dt_wait - get_shifted_video_pos(cur_video_pos)) / g_video_player_status.rate) >
 						g_fredorch_start_delay)
 					{
 						if (!get_all_latest_states())
 						{
+							results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
 							break;
 						}
 					}
 
 					if (!make_stop_checks())
 					{
+						results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
 						break;
 					}
 
@@ -8669,26 +9537,34 @@ void run_fredorch_funscript()
 						.arg(VideoTimeToStr(start_to_run_video_time).c_str());
 					qDebug().noquote() << "run_fredorch_funscript: hold zone ended";
 
-					double start_to_run_pos_mm = FredorchSplinePlanner::mmForDevPos(fd.positions_data, start_to_run_pos);
-					double diff = std::abs(cur_pos - start_to_run_pos_mm);
-
-					if (diff > 5.0)
+					if (sub_splined_data.size() == 0)
 					{
-						error_msg(QString("abs(cur_pos:%1 - start_to_run_pos_mm:%2(start_to_run_pos:%3)):%4 > 5.0")
-							.arg(cur_pos)
-							.arg(start_to_run_pos_mm)
-							.arg(start_to_run_pos)
-							.arg(diff));
 						results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
 						break;
 					}
-					else
+
+					double start_to_run_pos_mm = FredorchSplinePlanner::mmForDevPos(fd.positions_data, start_to_run_pos);
+					double diff = std::abs((cur_pos - zero_pos_mm) - start_to_run_pos_mm);
+
+					add_info += QString("\n\tabs((cur_pos:%1 - zero_pos_mm:%2) - start_to_run_pos_mm:%3(start_to_run_pos:%4)):%5 vs g_max_pos_diff_on_single_move_mm:%6")
+						.arg(cur_pos)
+						.arg(zero_pos_mm)
+						.arg(start_to_run_pos_mm)
+						.arg(start_to_run_pos)
+						.arg(diff)
+						.arg(g_max_pos_diff_on_single_move_mm);
+
+					if (diff > g_max_pos_diff_on_single_move_mm)
 					{
-						add_info += QString("\n\tabs(cur_pos:%1 - start_to_run_pos_mm:%2(start_to_run_pos:%3)) == %4")
+						pause_run(QString("abs((cur_pos:%1 - zero_pos_mm:%2) - start_to_run_pos_mm:%3(start_to_run_pos:%4)):%5 > g_max_pos_diff_on_single_move_mm:%6")
 							.arg(cur_pos)
+							.arg(zero_pos_mm)
 							.arg(start_to_run_pos_mm)
 							.arg(start_to_run_pos)
-							.arg(diff);
+							.arg(diff)
+							.arg(g_max_pos_diff_on_single_move_mm));
+						results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
+						break;
 					}
 
 					add_info += QString("\n\tmaking Loop On : %1").arg(get_cur_video_pos_str());
@@ -8715,100 +9591,414 @@ void run_fredorch_funscript()
 
 				if (!make_stop_checks())
 				{
+					results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
 					break;
 				}
 
 				if ( (cur_run_stroke_id != cur_plan_stroke_id) || ((hold_zone_spline_id == -1) && (cur_run_stroke_id == ffd.strokes_info.size() - 1)) )
 				{
-					if (!is_after_hold)
+					if ((!is_after_hold) || ((hold_zone_spline_id == -1) && (cur_run_stroke_id == ffd.strokes_info.size() - 1)))
 					{
-						add_info += QString("\n\twaiting move end time ... : %1 : "
-							"cur_run_sub_splined_expected_time_to_action_start:%2 cur_run_sub_splined_expected_time_to_action_end:%3 "
-							"cur_run_funscript_expected_time_to_action_end:%4")
+						int start_time_offset = 0;
+						if (stroke_updated_expected_end_ms.contains(cur_run_stroke_id - 1))
+						{
+							start_time_offset = stroke_updated_expected_end_ms[cur_run_stroke_id - 1] - stroke_expected_start_ms[cur_run_stroke_id];
+						}
+
+						add_info += QString("\n\twaiting move part ... : %1 : "
+							"cur_run_sub_splined_expected_time_to_action_start:%2 cur_run_sub_splined_expected_time_to_action_end:%3 start_time_offset:%4 "
+							"cur_run_funscript_expected_time_to_action_end:%5 stroke_expected_start_ms:%6 stroke_expected_end_ms:%7")
+							.arg(get_cur_video_pos_str())
+							.arg(VideoTimeToStr(cur_run_sub_splined_expected_time_to_action_start).c_str())
+							.arg(VideoTimeToStr(cur_run_sub_splined_expected_time_to_action_end).c_str())
+							.arg(start_time_offset)
+							.arg(VideoTimeToStr(ffd.funscript_data[ffd.strokes_info[cur_run_stroke_id].stroke_end_id].first).c_str())
+							.arg(VideoTimeToStr(stroke_expected_start_ms[cur_run_stroke_id]).c_str())
+							.arg(VideoTimeToStr(stroke_expected_end_ms[cur_run_stroke_id]).c_str());
+						qDebug().noquote() << "run_fredorch_funscript: waiting move part ...";
+
+						while ( (get_shifted_video_pos(cur_video_pos) < start_time_offset + ((cur_run_sub_splined_expected_time_to_action_start + cur_run_sub_splined_expected_time_to_action_end) / 2)) ||
+							( (get_shifted_video_pos(cur_video_pos) - (cur_run_sub_splined_expected_time_to_action_start + start_time_offset) < g_min_stroke_wait_from_start_ms) &&
+								(get_shifted_video_pos(cur_video_pos) < cur_run_sub_splined_expected_time_to_action_end + start_time_offset) ) ||
+							(get_shifted_video_pos(cur_video_pos) < cur_run_sub_splined_expected_time_to_action_end + start_time_offset - g_max_stroke_delay_until_the_end_ms) ||
+							(get_shifted_video_pos(frame_video_pos) < cur_run_sub_splined_expected_time_to_action_start + start_time_offset) )
+						{
+							if (!get_all_latest_states())
+							{
+								results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
+								break;
+							}
+
+							if (get_shifted_video_pos(frame_video_pos) >= cur_run_sub_splined_expected_time_to_action_start + start_time_offset + g_min_time_offset_from_expected_time_to_action_start_ms_for_dir_check)
+							{
+								if ( (cur_dir != ffd.strokes_info[cur_run_stroke_id].stroke_dir) && (cur_dir != unknown) )
+								{
+									add_info += QString("\n\tmove part ended : %1 : due to direction changed, last frame_video_pos:%2 cur_dir:%3")
+										.arg(get_cur_video_pos_str())
+										.arg(VideoTimeToStr(frame_video_pos).c_str())
+										.arg((int)cur_dir);
+									break;
+								}
+							}
+						}
+
+						add_info += QString("\n\tmove part ended : %1 : cur_run_sub_splined_expected_time_to_action_start:%2 cur_run_sub_splined_expected_time_to_action_end:%3 cur_run_funscript_expected_time_to_action_end:%4")
 							.arg(get_cur_video_pos_str())
 							.arg(VideoTimeToStr(cur_run_sub_splined_expected_time_to_action_start).c_str())
 							.arg(VideoTimeToStr(cur_run_sub_splined_expected_time_to_action_end).c_str())
 							.arg(VideoTimeToStr(ffd.funscript_data[ffd.strokes_info[cur_run_stroke_id].stroke_end_id].first).c_str());
-						qDebug().noquote() << "run_fredorch_funscript: waiting move end time ...";
+						qDebug().noquote() << "run_fredorch_funscript: move part ended";
 
-						int diff = std::abs(cur_run_sub_splined_expected_time_to_action_end - ffd.funscript_data[ffd.strokes_info[cur_run_stroke_id].stroke_end_id].first);
-						if (diff > 100)
+						if (cur_run_stroke_id == ffd.strokes_info.size() - 1)
 						{
-							add_info += QString("\n\tabs(cur_run_splined_expected_time_to_action_end - cur_run_funscript_expected_time_to_action_end):%1 > 100 ms").arg(diff);
-							results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
-							break;
-						}
-
-						while ( (cur_video_pos < ((cur_run_sub_splined_expected_time_to_action_start + cur_run_sub_splined_expected_time_to_action_end)/2)) ||
-							(cur_dir == ffd.strokes_info[cur_run_stroke_id].stroke_dir || cur_dir == unknown) )
-							/*while ((int)((double)(cur_run_sub_splined_expected_time_to_action_end + g_funscript_time_shift_ms + g_delta_hold_wait - cur_video_pos) / g_video_player_status.rate) >
-								g_fredorch_start_delay)*/
-						{
-							if (!get_all_latest_states())
+							if (!g_pW->fredorch_LoopOff())
 							{
+								error_msg("fredorch_LoopOff(...) failed");
+								results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
 								break;
 							}
 						}
 
-						if (!make_stop_checks())
+						if (cur_run_stroke_id > first_cur_stroke_id)
 						{
+							TurnaroundPeak peak;
+							peak = find_turnaround_peak(frames_data_history, ffd.strokes_info[cur_run_stroke_id].stroke_dir, stroke_expected_start_ms[cur_run_stroke_id], (stroke_expected_end_ms[cur_run_stroke_id - 1] - stroke_expected_start_ms[cur_run_stroke_id - 1]) / 2, &add_info);
+							if (!peak.detected)
+							{
+								pause_run("find_turnaround_peak(...) failed");
+								results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
+								break;
+							}
+							stroke_peak_end[cur_run_stroke_id - 1] = peak;
+							double pos_diff = (peak.pos - zero_pos_mm) - stroke_expected_start_pos_mm[cur_run_stroke_id];
+
+							add_info += QString("\n\tcur run stroke start pos : %1 : pos_diff:%2 zero_pos_mm:%3 peak.pos:%4 "
+								"stroke_expected_start_pos_mm:%5 stroke_expected_start_ms:%6 min_peak_time_ms:%7 max_peak_time_ms:%8")
+								.arg(get_cur_video_pos_str())
+								.arg(pos_diff)
+								.arg(zero_pos_mm)
+								.arg(peak.pos)
+								.arg(stroke_expected_start_pos_mm[cur_run_stroke_id])
+								.arg(VideoTimeToStr(stroke_expected_start_ms[cur_run_stroke_id]).c_str())
+								.arg(VideoTimeToStr(peak.min_peak_time_ms).c_str())
+								.arg(VideoTimeToStr(peak.max_peak_time_ms).c_str());
+
+							if (std::abs(pos_diff) > g_max_pos_diff_on_single_move_mm)
+							{
+								pause_run(QString("cur run stroke:%1 : start abs(pos_diff:%2) > g_max_pos_diff_on_single_move_mm:%3")
+									.arg(cur_run_stroke_id)
+									.arg(pos_diff)
+									.arg(g_max_pos_diff_on_single_move_mm));
+								results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
+								break;
+							}
+							else
+							{
+								zero_pos_mm += pos_diff;
+							}
+
+							if ((!stroke_splined_data.contains(cur_run_stroke_id-1)) || (!stroke_splined_data.contains(cur_run_stroke_id)))
+							{
+								pause_run(QString("cur_run_stroke_id:%1 : !stroke_splined_data.contains(cur_run_stroke_id-1) || !stroke_splined_data.contains(cur_run_stroke_id)")
+									.arg(cur_run_stroke_id));
+								results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
+								break;
+							}
+
+							if ((stroke_splined_data[cur_run_stroke_id - 1].back().device_speed != FredorchSplinePlanner::DEVICE_STOP_SPEED) &&
+								(stroke_splined_data[cur_run_stroke_id].front().device_speed != FredorchSplinePlanner::DEVICE_STOP_SPEED))
+							{
+								start_time_offset = get_shifted_video_pos((peak.min_peak_time_ms + peak.max_peak_time_ms) / 2) - stroke_expected_start_ms[cur_run_stroke_id];
+							}
+						}
+
+						double cur_pos_aligned = cur_pos - zero_pos_mm;
+						double segment_start_pos_mm = stroke_expected_start_pos_mm[cur_run_stroke_id];
+						double segment_end_pos_mm;
+						int related_cur_pos_ms = -1;
+
+						add_info += QString("\n\tcur pos aligned : %1 : cur_pos_aligned:%2 cur_pos:%3 updated zero_pos_mm:%4 stroke_expected_start_pos_mm:%5 stroke_expected_end_pos_mm:%6")
+							.arg(get_cur_video_pos_str())
+							.arg(cur_pos_aligned)
+							.arg(cur_pos)
+							.arg(zero_pos_mm)
+							.arg(stroke_expected_start_pos_mm[cur_run_stroke_id])
+							.arg(stroke_expected_end_pos_mm[cur_run_stroke_id]);
+
+						for (auto &fsd: stroke_splined_data[cur_run_stroke_id])
+						{
+							segment_end_pos_mm = FredorchSplinePlanner::mmForDevPos(fd.positions_data, fsd.device_pos);
+
+							if  ( (cur_pos_aligned >= min(segment_start_pos_mm, segment_end_pos_mm)) &&
+									(cur_pos_aligned <= max(segment_start_pos_mm, segment_end_pos_mm)) )
+							{
+								related_cur_pos_ms = fsd.expected_time_to_action_start +
+									(int)(((double)(fsd.expected_time_to_action_end - fsd.expected_time_to_action_start) *
+									(cur_pos_aligned - segment_start_pos_mm)) /
+									(segment_end_pos_mm - segment_start_pos_mm));
+								break;
+							}
+
+							segment_start_pos_mm = segment_end_pos_mm;
+						}
+
+						if (related_cur_pos_ms == -1)
+						{
+							if (std::abs(stroke_expected_end_pos_mm[cur_run_stroke_id] - cur_pos_aligned) < 5.0)
+							{
+								related_cur_pos_ms = stroke_expected_end_ms[cur_run_stroke_id];
+							}
+							else
+							{
+								pause_run(QString("failed to get related_cur_pos_ms : cur_pos:%1 cur_pos_aligned:%2 updated zero_pos_mm:%3\n"
+									"stroke_expected_start_pos_mm:%4 stroke_expected_end_pos_mm:%5")
+									.arg(cur_pos)
+									.arg(cur_pos_aligned)
+									.arg(zero_pos_mm)
+									.arg(stroke_expected_start_pos_mm[cur_run_stroke_id])
+									.arg(stroke_expected_end_pos_mm[cur_run_stroke_id]));
+								results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
+								break;
+							}
+						}
+
+						int cur_run_stroke_expected_end_time_ms = stroke_expected_end_ms[cur_run_stroke_id];
+						int last_frame_video_pos = frames_data_history.back().video_pos_in_ms;
+						int cur_run_stroke_updated_expected_end_time_ms = get_shifted_video_pos(last_frame_video_pos) + (cur_run_stroke_expected_end_time_ms - related_cur_pos_ms);
+						stroke_updated_expected_end_ms[cur_run_stroke_id] = cur_run_stroke_updated_expected_end_time_ms;
+
+						int cur_run_stroke_end_expected_video_time_dif = cur_run_stroke_updated_expected_end_time_ms -
+							cur_run_stroke_expected_end_time_ms;
+
+						add_info += QString(
+							"\n\tcur run stroke expected video time end : %1 : cur_run_stroke_id:%2 cur_run_stroke_end_expected_video_time_dif:%3 "
+							"\n\tcur_run_stroke_updated_expected_end_time_ms:%4 cur_run_stroke_expected_end_time_ms:%5 last_frame_video_pos:%6")
+							.arg(get_cur_video_pos_str())
+							.arg(cur_run_stroke_id)
+							.arg(cur_run_stroke_end_expected_video_time_dif)
+							.arg(VideoTimeToStr(cur_run_stroke_updated_expected_end_time_ms).c_str())
+							.arg(VideoTimeToStr(cur_run_stroke_expected_end_time_ms).c_str())
+							.arg(VideoTimeToStr(last_frame_video_pos).c_str());
+
+						if (std::abs(cur_run_stroke_end_expected_video_time_dif) > g_max_finished_stroke_end_video_time_dif_ms)
+						{
+							pause_run(QString("cur_run_stroke_id:%1 abs(cur_run_stroke_end_expected_video_time_dif:%2) > g_max_finished_stroke_end_video_time_dif_ms: %3")
+								.arg(cur_run_stroke_id)
+								.arg(cur_run_stroke_end_expected_video_time_dif)
+								.arg(g_max_finished_stroke_end_video_time_dif_ms));
+							results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
 							break;
 						}
 
-						add_info += QString("\n\tmove ended : %1 : cur_run_splined_expected_time_to_action_end:%2 cur_run_funscript_expected_time_to_action_end:%3")
+
+						int max_peak_diff = 0;
+						{
+							for (const auto& [stroke_id, peak] : stroke_peak_end)
+							{
+								if (!stroke_peak_diff_vs_expected.contains(stroke_id))
+								{
+									if ((!stroke_splined_data.contains(stroke_id)) || (!stroke_splined_data.contains(stroke_id + 1)))
+									{
+										pause_run(QString("cur_run_stroke_id:%1 : !stroke_splined_data.contains(stroke_id:%2):%3 || !stroke_splined_data.contains(stroke_id + 1):%4")
+											.arg(cur_run_stroke_id)
+											.arg(stroke_id)
+											.arg(!stroke_splined_data.contains(stroke_id))
+											.arg(!stroke_splined_data.contains(stroke_id + 1)));
+										results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
+										break;
+									}
+
+									if ((stroke_splined_data[stroke_id].back().device_speed != FredorchSplinePlanner::DEVICE_STOP_SPEED) &&
+										(stroke_splined_data[stroke_id + 1].front().device_speed != FredorchSplinePlanner::DEVICE_STOP_SPEED) &&
+										(stroke_splined_data[stroke_id].back().device_speed > 2))
+									{
+										int _stroke_updated_expected_end_ms = stroke_updated_expected_end_ms[stroke_id];
+										int _stroke_real_end_ms = (peak.min_peak_time_ms + peak.max_peak_time_ms) / 2;
+										int _stroke_peak_diff_vs_updated_expected = _stroke_real_end_ms - _stroke_updated_expected_end_ms;
+										int _stroke_peak_diff_vs_expected = _stroke_real_end_ms - stroke_expected_end_ms[stroke_id];
+										add_info += QString(
+											"\n\tstroke_id:%1 _stroke_peak_diff_vs_updated_expected:%2 _stroke_peak_diff_vs_expected:%3 device_speed:%4 "
+											"_stroke_updated_expected_end_ms:%5 stroke_expected_end_ms:%6 _stroke_real_end_ms:%7")
+											.arg(stroke_id)
+											.arg(_stroke_peak_diff_vs_updated_expected)
+											.arg(_stroke_peak_diff_vs_expected)
+											.arg(stroke_splined_data[stroke_id].back().device_speed)
+											.arg(VideoTimeToStr(_stroke_updated_expected_end_ms).c_str())
+											.arg(VideoTimeToStr(stroke_expected_end_ms[stroke_id]).c_str())
+											.arg(VideoTimeToStr(_stroke_real_end_ms).c_str());
+										stroke_peak_diff_vs_expected[stroke_id] = _stroke_peak_diff_vs_expected;
+									}
+									else
+									{
+										stroke_peak_diff_vs_expected[stroke_id] = 0;
+									}
+								}
+
+								int _stroke_peak_diff_vs_expected = stroke_peak_diff_vs_expected[stroke_id];
+								if (_stroke_peak_diff_vs_expected > max_peak_diff)
+								{
+									max_peak_diff = _stroke_peak_diff_vs_expected;
+								}
+							}
+						}
+
+						add_info += QString("\n\tmax peak diff : %1 : max_peak_diff:%2")
 							.arg(get_cur_video_pos_str())
-							.arg(VideoTimeToStr(cur_run_sub_splined_expected_time_to_action_end).c_str())
-							.arg(VideoTimeToStr(ffd.funscript_data[ffd.strokes_info[cur_run_stroke_id].stroke_end_id].first).c_str());
-						qDebug().noquote() << "run_fredorch_funscript: move ended";
-					}
+							.arg(max_peak_diff);
 
-					/*
-					// thay can relate to new plan stroke
+						int dt_wait = g_delta_move_end_wait; // max(max_peak_diff + g_max_peak_diff_add_dt_wait, g_delta_move_end_wait);
+						if (cur_run_stroke_id == ffd.strokes_info.size() - 1)
+						{
+							// final stroke wait
+							dt_wait += dt_final_stroke_wait;
+						}
+						if (stroke_splined_data[cur_run_stroke_id].back().device_speed <= 2)
+						{
+							if (cur_run_stroke_expected_end_time_ms > cur_run_stroke_updated_expected_end_time_ms)
+							{
+								dt_wait += (cur_run_stroke_expected_end_time_ms - cur_run_stroke_updated_expected_end_time_ms) / 2;
+								add_info += QString(
+									"\n\tcur_run_stroke_id:%1 device_speed == %2 cur_run_stroke_expected_end_time_ms:%3 > cur_run_stroke_updated_expected_end_time_ms:%4 dt_wait += %5")
+									.arg(cur_run_stroke_id)
+									.arg(stroke_splined_data[cur_run_stroke_id].back().device_speed)
+									.arg(VideoTimeToStr(cur_run_stroke_expected_end_time_ms).c_str())
+									.arg(VideoTimeToStr(cur_run_stroke_updated_expected_end_time_ms).c_str())
+									.arg((cur_run_stroke_expected_end_time_ms - cur_run_stroke_updated_expected_end_time_ms) / 2);
+							}
+						}
 
-					if (cur_spline_id + sub_splined_data.size() < splined_data.size())
-					{
-						error_msg(QString("cur_run_stroke_id:%1: cur_spline_id:%2 + sub_splined_data.size():%3 < splined_data.size():%4")
+						int next_move_dur = -1;
+						int next_plan_move_dur = -1;
+						int next_plan_req_slots = 0;
+						if ( (cur_run_stroke_id < ffd.strokes_info.size() - 1) && (hold_zone_spline_id == -1) )
+						{
+							next_move_dur = sub_splined_data.back().expected_time_to_action_end - sub_splined_data.front().expected_time_to_action_start;
+
+							if (cur_run_stroke_id < ffd.strokes_info.size() - 2)
+							{
+								add_info += QString("\n\tgenerate_fredorch_splined_funscript started : %1")
+									.arg(get_cur_video_pos_str());
+								std::vector<fredorch_splined_data> sub_splined_data_tmp;
+								std::vector<fredorch_splined_data>* p_splined_data_tmp;
+								p_splined_data_tmp = splines_storage.waitAndGetSpline(cur_run_stroke_id + 2);
+								if (p_splined_data_tmp == nullptr)
+								{
+									add_info += QString("\n\tget generate_fredorch_splined_funscript failed: %1")
+										.arg(get_cur_video_pos_str());
+									results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
+									break;
+								}
+								add_info += QString("\n\tgenerate_fredorch_splined_funscript finished : %1")
+									.arg(get_cur_video_pos_str());
+
+								if (p_splined_data_tmp->front().device_speed != FredorchSplinePlanner::DEVICE_STOP_SPEED)
+								{
+									get_sub_splined_data(*p_splined_data_tmp, 0, sub_splined_data_tmp);
+									next_plan_move_dur = sub_splined_data_tmp.back().expected_time_to_action_end - sub_splined_data_tmp.front().expected_time_to_action_start;
+									int min_segment_duration_ms = (sub_splined_data_tmp.back().device_pos > sub_splined_data_tmp.front().device_pos) ? g_min_segment_duration_forward_ms : g_min_segment_duration_backward_ms;
+
+									next_plan_req_slots = (int)(min((int)(next_plan_move_dur / min_segment_duration_ms), g_max_segments) + 1) / 2;
+
+									if (next_move_dur > next_plan_req_slots * g_min_time_reserve_for_set_single_slot)
+									{
+										dt_wait = max(dt_wait, min(next_move_dur - (next_plan_req_slots * g_min_time_reserve_for_set_single_slot), 200));
+									}
+								}
+							}
+							else
+							{
+								dt_wait = max(dt_wait, min(next_move_dur/2, 200));
+							}
+						}
+
+						add_info += QString(
+							"\n\twaiting move end time ... : %1 : cur_run_stroke_id:%2 max_peak_diff:%3 dt_wait:%4 "
+							"next_move_dur:%5 next_plan_move_dur:%6 next_plan_req_slots:%7 "
+							"cur_run_stroke_updated_expected_end_time_ms:%8 cur_run_stroke_expected_end_time_ms:%9 "
+							"cur_run_sub_splined_expected_time_to_action_start:%10 start_time_offset:%11")
+							.arg(get_cur_video_pos_str())
 							.arg(cur_run_stroke_id)
-							.arg(cur_spline_id)
-							.arg(sub_splined_data.size())
-							.arg(splined_data.size()));
-						results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
-						break;
-					}
+							.arg(max_peak_diff)
+							.arg(dt_wait)
+							.arg(next_move_dur)
+							.arg(next_plan_move_dur)
+							.arg(next_plan_req_slots)
+							.arg(VideoTimeToStr(cur_run_stroke_updated_expected_end_time_ms).c_str())
+							.arg(VideoTimeToStr(cur_run_stroke_expected_end_time_ms).c_str())
+							.arg(VideoTimeToStr(cur_run_sub_splined_expected_time_to_action_start).c_str())
+							.arg(start_time_offset);
+						qDebug().noquote() << "run_fredorch_funscript: waiting move end time ...";
 
-					if (hold_zone_spline_id >= 0)
-					{
-						error_msg("hold_zone_spline_id >= 0");
-						results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
-						break;
-					}*/
+						if (max_peak_diff > g_max_peak_diff_err)
+						{
+							pause_run(QString("cur_run_stroke_id:%1 : max_peak_diff:%2 > g_max_peak_diff_err:%3")
+								.arg(cur_run_stroke_id)
+								.arg(max_peak_diff)
+								.arg(g_max_peak_diff_err));
+							results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
+							break;
+						}
+
+						while (get_shifted_video_pos(cur_video_pos) < cur_run_stroke_updated_expected_end_time_ms + dt_wait)
+						{
+							if (!get_all_latest_states())
+							{
+								results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
+								break;
+							}
+
+							if (get_shifted_video_pos(frame_video_pos) >= cur_run_sub_splined_expected_time_to_action_start + start_time_offset + g_min_time_offset_from_expected_time_to_action_start_ms_for_dir_check)
+							{
+								if ((cur_dir != ffd.strokes_info[cur_run_stroke_id].stroke_dir) && (cur_dir != unknown))
+								{
+									add_info += QString("\n\tmove ended : %1 : due to direction changed, last frame_video_pos:%2 cur_dir:%3")
+										.arg(get_cur_video_pos_str())
+										.arg(VideoTimeToStr(frame_video_pos).c_str())
+										.arg((int)cur_dir);
+									break;
+								}
+							}
+						}
+
+						add_info += QString("\n\tmove ended : %1")
+							.arg(get_cur_video_pos_str());
+						qDebug().noquote() << "run_fredorch_funscript: move ended";
+
+						if (!make_stop_checks())
+						{
+							results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
+							break;
+						}
+					}
 
 					results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
 					add_info.clear();
-					cur_run_stroke_id = cur_plan_stroke_id;
 
-					if (cur_run_stroke_id >= ffd.strokes_info.size() - 1)
+					if (cur_run_stroke_id == ffd.strokes_info.size() - 1)
 					{
 						break;
 					}
-				}
 
-				//// temporal
-				//{
-				//	results[cur_run_stroke_id - first_cur_stroke_id].add_info = add_info;
-				//	break;
-				//}
+					cur_run_stroke_id = cur_plan_stroke_id;
+				}
 			}
 
-			g_pW->fredorch_stop();
+			g_pW->fredorch_Pause();
+			g_pW->fredorch_LoopOff();
+
+			get_splines.request_stop();
 			g_threaded_player_status.stop();
 
-			save_frames_data_history_funscript("E:\\pr\\Tools\\HismithControl\\source\\tests\\test.res.funscript", frames_data_history, fd, g_max_device_pos);
-			save_splined_funscript("E:\\pr\\Tools\\HismithControl\\source\\tests\\test.splined.funscript", all_splined_data,
-				ffd.funscript_data[ffd.strokes_info[first_cur_stroke_id].stroke_begin_id].first,
-				ffd.funscript_data[ffd.strokes_info[first_cur_stroke_id].stroke_begin_id].second,
-				g_max_device_pos, fd);
-			save_splined_data_csv("E:\\pr\\Tools\\HismithControl\\source\\tests\\test.splined_data.csv", all_splined_data);
+			if (all_splined_data.size() > 0 && frames_data_history.size() > 0)
+			{
+				QFileInfo info(funscript_fname);
+				save_frames_data_history_funscript(g_root_dir + "\\res_data\\" + info.completeBaseName() + ".res.funscript", frames_data_history, fd);
+				save_splined_funscript(g_root_dir + "\\res_data\\" + info.completeBaseName() + ".splined.funscript", all_splined_data,
+					ffd.funscript_data[ffd.strokes_info[first_cur_stroke_id].stroke_begin_id].first,
+					start_strokes_device_pos,
+					fd);
+				save_splined_data_csv(g_root_dir + "\\res_data\\" + info.completeBaseName() + ".splined_data.csv", all_splined_data);
+			}
 
 			QString result_str;
 			for (int i = 0; i < ffd.strokes_info.size() - first_cur_stroke_id; i++)
@@ -8821,9 +10011,9 @@ void run_fredorch_funscript()
 			}
 
 			g_results_file_data += QString(
-				"video_name:%1 start_t:%2[%3 msec]\n"
+				"\n\nvideo_name:%1 start_t:%2[%3 msec]\n"
 				"video_speed_rate:%4\n"
-				"start_info:\n%5\n"
+				"start_info:%5"
 				"%6")
 				.arg(start_video_name)
 				.arg(VideoTimeToStr(start_video_pos).c_str())
@@ -8844,8 +10034,6 @@ void run_fredorch_funscript()
 				});
 
 			g_results_file_data.clear();
-
-			return cleanup();
 		}
 
 		// Post-loop safety net: if a stop/teardown path (disconnect() or the
@@ -11741,6 +12929,8 @@ void SaveSettings()
 	data_list.append({ "hotkey_use_modify_funscript_functions", g_hotkey_use_modify_funscript_functions });
 	data_list.append({ "hotkey_funscript_time_shift_up", g_hotkey_funscript_time_shift_up });
 	data_list.append({ "hotkey_funscript_time_shift_down", g_hotkey_funscript_time_shift_down });
+	data_list.append({ "hotkey_max_device_pos_up", g_hotkey_max_device_pos_up });
+	data_list.append({ "hotkey_max_device_pos_down", g_hotkey_max_device_pos_down });
 
 	linearListToXml(document, root, data_list);
 
@@ -11797,6 +12987,8 @@ bool LoadSettings()
 	g_hotkey_use_modify_funscript_functions = data_map["hotkey_use_modify_funscript_functions"];
 	g_hotkey_funscript_time_shift_up = data_map["hotkey_funscript_time_shift_up"];
 	g_hotkey_funscript_time_shift_down = data_map["hotkey_funscript_time_shift_down"];
+	g_hotkey_max_device_pos_up = data_map["hotkey_max_device_pos_up"];
+	g_hotkey_max_device_pos_down = data_map["hotkey_max_device_pos_down"];
 	g_pW->RegisterHotKeys();
 
 	{
@@ -12105,48 +13297,70 @@ int main(int argc, char *argv[])
 			return 0;
 		}*/
 
-		/*{
-			const QString diagPath = "E:\\pr\\Tools\\HismithControl\\source\\tests\\verify.log";
-			QString diag;
-			fredorch_data fd;
-			const bool fdOk = get_fredorch_statistics_data(fd);
-			diag += QString("fd_ok=%1 pos_data=%2 spd_data=%3\n")
-				.arg(fdOk).arg((int)fd.positions_data.size()).arg((int)fd.speeds_data.size());
+		//{
+		//	const QString diagPath = "E:\\pr\\Tools\\HismithControl\\source\\tests\\verify.log";
+		//	QString diag;
+		//	fredorch_data fd;
+		//	const bool fdOk = get_fredorch_statistics_data(fd);
+		//	diag += QString("fd_ok=%1 pos_data=%2 spd_data=%3\n")
+		//		.arg(fdOk).arg((int)fd.positions_data.size()).arg((int)fd.speeds_data.size());
 
-			fredorch_funscript_data ffd;
-			if (get_fredorch_funscript_data("E:\\pr\\Tools\\HismithControl\\source\\tests\\test.funscript", ffd))
-			{
-				std::vector<fredorch_splined_data> splined_data;
-				QString res_details;
-				const bool genOk = generate_fredorch_splined_funscript(ffd, 0, ffd.funscript_data[0].first, fd,
-					g_max_device_pos, 0, g_num_splines, g_min_move_duration_near_plateau_ms, g_min_plateau_ms, g_max_hold_zone_epsilon, splined_data, &res_details);
-				diag += QString("gen_ok=%1 splined_rows=%2\n---- details ----\n%3---- end details ----\n")
-					.arg((int)genOk).arg((int)splined_data.size()).arg(res_details);
-				if (genOk)
-				{
-					save_splined_funscript("E:\\pr\\Tools\\HismithControl\\source\\tests\\test.splined.funscript", splined_data,
-						ffd.funscript_data[0].first,
-						ffd.funscript_data[0].second,
-						g_max_device_pos, fd);
-					save_splined_data_csv("E:\\pr\\Tools\\HismithControl\\source\\tests\\test.splined_data.csv", splined_data);
-				}
-			}
-			else
-			{
-				diag += "funscript_parse_failed\n";
-			}
+		//	fredorch_funscript_data ffd;
+		//	QString funscript_path =
+		//		"E:\\pr\\Tools\\HismithControl\\source\\tests\\test1.funscript";
+		//	if (get_fredorch_funscript_data(funscript_path, ffd))
+		//	{
+		//		std::vector<fredorch_splined_data> splined_data;
+		//		QString res_details;
+		//		bool genOk;
 
-			QFile df(diagPath);
-			if (df.open(QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate))
-			{
-			 QTextStream ts(&df);
-			 ts << diag;
-			 df.close();
-			}
-			qInfo().noquote() << "VERIFY LOG START" << diag << "VERIFY LOG END";
+		//		//genOk = generate_fredorch_splined_funscript(ffd,
+		//		//	0, ffd.funscript_data[0].first, -1, ffd.funscript_data.size() - 1,
+		//		//	fd,
+		//		//	g_max_device_pos, 0, g_max_segments, g_max_segments_between_plateaus, g_min_move_duration_near_plateau_planned_ms, g_min_plateau_planned_ms, g_min_stroke_duration_planned_ms, g_max_hold_zone_epsilon, g_min_segment_duration_forward_ms, g_min_segment_duration_backward_ms, splined_data, &res_details);
 
-			return 0;
-		}*/
+		//		for (int id = 0; id < static_cast<int>(ffd.strokes_info.size()); ++id) {
+		//			std::vector<fredorch_splined_data> result;
+		//			genOk = generate_fredorch_splined_funscript(ffd, ffd.strokes_info[id].stroke_begin_id,
+		//				ffd.funscript_data[ffd.strokes_info[id].stroke_begin_id].first, -1,
+		//				ffd.strokes_info[id].stroke_end_id,
+		//				fd, g_max_device_pos, 1, g_max_segments, g_max_segments_between_plateaus,
+		//				g_min_move_duration_near_plateau_planned_ms, g_min_plateau_planned_ms, g_min_stroke_duration_planned_ms,
+		//				g_max_hold_zone_epsilon, g_min_segment_duration_forward_ms, g_min_segment_duration_backward_ms, result);
+		//			if (!genOk)
+		//			{
+		//				break;
+		//			}
+		//			splined_data.append_range(result);
+		//		}
+
+		//		diag += QString("gen_ok=%1 splined_rows=%2\n---- details ----\n%3---- end details ----\n")
+		//			.arg((int)genOk).arg((int)splined_data.size()).arg(res_details);
+		//		if (genOk)
+		//		{
+		//			save_splined_funscript("E:\\pr\\Tools\\HismithControl\\source\\tests\\test1.splined.funscript", splined_data,
+		//				ffd.funscript_data[0].first,
+		//				FredorchSplinePlanner::devPosForSecond(fd.positions_data, ffd.funscript_data[0].second, g_max_device_pos),
+		//				fd);
+		//			save_splined_data_csv("E:\\pr\\Tools\\HismithControl\\source\\tests\\test1.splined_data.csv", splined_data);
+		//		}
+		//	}
+		//	else
+		//	{
+		//		diag += "funscript_parse_failed\n";
+		//	}
+
+		//	QFile df(diagPath);
+		//	if (df.open(QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate))
+		//	{
+		//	 QTextStream ts(&df);
+		//	 ts << diag;
+		//	 df.close();
+		//	}
+		//	qInfo().noquote() << "VERIFY LOG START" << diag << "VERIFY LOG END";
+
+		//	//return 0;
+		//}
 
 		//get_statistics_with_hismith();
 

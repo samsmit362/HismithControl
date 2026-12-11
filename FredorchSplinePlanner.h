@@ -326,7 +326,11 @@ namespace FredorchSplinePlanner
         int numSegs,
         int minPlateauMs,
         std::vector<Segment>& outSegments,
-        bool allow_hold_zone = true)
+        bool allow_hold_zone = true,
+        int maxMoveSegsBetweenHolds = 4,
+        double minMoveSegMs = 250.0,
+        int minSegmentDurationMs = 60,
+        double maxOriginSpeedDiff = 1.25)
     {
         outSegments.clear();
         if (numSegs < 1) numSegs = 1;
@@ -539,7 +543,7 @@ namespace FredorchSplinePlanner
         // the DP from using speeds the original trajectory never reaches
         if (maxOriginSpeedMmSec > 0.0)
         {
-            const double originSpeedCap = std::max(vOfSpeed.front(), maxOriginSpeedMmSec * 1.25);
+            const double originSpeedCap = std::max(vOfSpeed.front(), maxOriginSpeedMmSec * maxOriginSpeedDiff);
             for (int s = S - 1; s > 0; s--)
             {
                 if (vOfSpeed[s] > originSpeedCap)
@@ -550,7 +554,16 @@ namespace FredorchSplinePlanner
         }
 
         // -----------------------------------------------------------------
-        // DP tables: dp[step][posIdx][speed]
+        // Consecutive-move-segment limit (applied only when H > 0).
+        // Between any two holds (or stroke boundaries) the DP may use at
+        // most maxMoveSegsBetweenHolds move segments in a row.
+        // -----------------------------------------------------------------
+        const int maxConsecLimit = (H > 0 && maxMoveSegsBetweenHolds > 0)
+            ? std::min(numSteps, maxMoveSegsBetweenHolds)
+            : numSteps;
+
+        // -----------------------------------------------------------------
+        // DP tables: dp[step][posIdx][speed][consecMoves]
         // -----------------------------------------------------------------
         struct DpNode
         {
@@ -558,19 +571,25 @@ namespace FredorchSplinePlanner
             double accumTime = 0.0;
             int prevPosIdx = -1;
             int prevSpeed = -1;
+            int prevConsec = -1;
         };
 
-        std::vector<std::vector<std::vector<DpNode>>> dp(
+        std::vector<std::vector<std::vector<std::vector<DpNode>>>> dp(
             numSteps + 1,
-            std::vector<std::vector<DpNode>>(P, std::vector<DpNode>(ST)));
+            std::vector<std::vector<std::vector<DpNode>>>(
+                P,
+                std::vector<std::vector<DpNode>>(
+                    ST,
+                    std::vector<DpNode>(maxConsecLimit + 1))));
 
-        // Init: step 0, posIdx 0 (grid[0] == posStart), any speed
+        // Init: step 0, posIdx 0 (grid[0] == posStart), any speed, consecMoves = 0
         for (int s = 0; s <= maxSafeSpeed; s++)
         {
-            dp[0][0][s].cost = 0.0;
-            dp[0][0][s].accumTime = 0.0;
-            dp[0][0][s].prevPosIdx = -1;
-            dp[0][0][s].prevSpeed = -1;
+            dp[0][0][s][0].cost = 0.0;
+            dp[0][0][s][0].accumTime = 0.0;
+            dp[0][0][s][0].prevPosIdx = -1;
+            dp[0][0][s][0].prevSpeed = -1;
+            dp[0][0][s][0].prevConsec = -1;
         }
 
         // Weights of the objective function.
@@ -586,6 +605,20 @@ namespace FredorchSplinePlanner
 
         const double totalMs = static_cast<double>(tEnd - tStart);
         const double idealStepMs = totalMs / numSteps;
+
+        // Minimum duration of a single move segment (ms), applied only when
+        // hold zones are available (H > 0). Clamped to totalMs so that
+        // ultra-short strokes don't make the DP infeasible.
+        const double effectiveMinMoveMs = (H > 0 && minMoveSegMs > 0.0)
+            ? std::min(minMoveSegMs, totalMs)
+            : 0.0;
+
+        // Minimum duration of ANY move segment (unconditional, not tied to H > 0).
+        // Prevents the DP from producing ultra-short "micro" segments that the
+        // physical actuator cannot execute reliably. Clamped to totalMs.
+        const double minSegMs = (minSegmentDurationMs > 0)
+            ? std::min(static_cast<double>(minSegmentDurationMs), totalMs)
+            : 0.0;
 
         // -----------------------------------------------------------------
         // Peak smoothness detection
@@ -635,179 +668,201 @@ namespace FredorchSplinePlanner
             {
                 for (int sPrev = 0; sPrev < ST; sPrev++)
                 {
-                    const DpNode& cur = dp[k - 1][pPrev][sPrev];
-                    if (!std::isfinite(cur.cost)) continue;
-
-                    const bool prevIsHold = (sPrev >= S);
-
-                    // Apply a transition candidate: compute the step cost and
-                    // relax the target node. Hold states (sNext >= S) carry no
-                    // speed-profile / smooth-peak penalty; dv is zero at stop
-                    // boundaries (arrive / leave a hold at any speed).
-                    auto relax = [&](int pNext, int sNext, double segMs, double dv)
+                    for (int curConsec = 0; curConsec <= maxConsecLimit; curConsec++)
                     {
-                        const double newAccum = cur.accumTime + segMs;
+                        const DpNode& cur = dp[k - 1][pPrev][sPrev][curConsec];
+                        if (!std::isfinite(cur.cost)) continue;
 
-                        // Shape error: evaluate reference at the ACTUAL accumulated
-                        // time, not the uniform step grid. This is critical when
-                        // hold segments are present: the uniform grid (tk) would
-                        // advance by 1 step regardless of whether the device moved
-                        // or held, producing a wrong target position.
-                        const int tActual = std::clamp(
-                            tStart + static_cast<int>(std::round(newAccum)), tStart, tEnd);
-                        const double sRefActual = sampleOriginSecondAt(origin, tActual);
-                        const double refMmActual = std::clamp(
-                            std::clamp(sRefActual, 0.0, 100.0) / 100.0 * mt, mmLo, mmHi);
-                        const double shapeErr = gridMm[pNext] - refMmActual;
+                        const bool prevIsHold = (sPrev >= S);
 
-                        // Time error: only check on the FINAL step. Intermediate
-                        // steps (including hold segments where pNext == pPrev)
-                        // would get a spurious penalty because targetTimeAtGridPos
-                        // is unchanged while newAccum grows. This forced the DP
-                        // to avoid intermediate holds and pack time error into the
-                        // final step.
-                        double timeCost = 0.0;
-                        if (k == numSteps)
+                        // Apply a transition candidate: compute the step cost and
+                        // relax the target node. Hold states (sNext >= S) carry no
+                        // speed-profile / smooth-peak penalty; dv is zero at stop
+                        // boundaries (arrive / leave a hold at any speed).
+                        auto relax = [&](int pNext, int sNext, double segMs, double dv, int nextConsec)
                         {
-                            const double timeErr = newAccum - totalMs;
-                            timeCost = wTime * 5.0 * (timeErr * timeErr);
-                        }
+                            const double newAccum = cur.accumTime + segMs;
 
-                        // Speed-profile penalty: kept near-zero. The S-curve
-                        // shape is already encoded in targetTimeAtGridPos
-                        // (non-uniform time targets per grid position), so a
-                        // strong speed penalty only fights the time term and
-                        // inflates the accumulated duration.
-                        double speedProfileCost = 0.0;
-                        double smoothPeakCost = 0.0;
-                        double finalHoldCost = 0.0;
-                        if (sNext >= S && k == numSteps && penalizeFinalHold)
-                        {
-                            // A hold as the final segment is a "free lunch"
-                            // (near-zero shape/time error under the x5 final-step
-                            // weight), so the DP tends to park at the end position.
-                            // Penalize it when the reference is still moving at
-                            // the end of the stroke. The penalty is calibrated to
-                            // the 70 ms end-deviation acceptance threshold: the
-                            // DP takes the final hold only when the no-hold final
-                            // time error would exceed ~70 ms. Scaling it by the
-                            // whole step duration instead (idealStepMs) made the
-                            // penalty dominate even legitimate >70 ms corrections
-                            // on long slow strokes and blocked the end hold.
-                            finalHoldCost = wTime * 5.0 * 70.0 * 70.0;
-                        }
-                        if (sNext < S)
-                        {
-                            // Speed-profile penalty: compare the device speed against
-                            // the ACTUAL local reference speed over this segment's real
-                            // time interval [tPrev, tActual]. This matters most in a
-                            // move/hold "staircase": the DP used to over-hold (a longer
-                            // pause lowers the instantaneous shape error) and then jump
-                            // to a high speed to catch up the time. The local reference
-                            // speed stays low (~the original slope), so a large speed
-                            // jump is now strongly penalized, while a slow-but-steady
-                            // speed 0 segment stays cheap.
-                            // The cost is integrated over the segment duration
-                            // (w * speedErr^2 * duration) so that one long move and
-                            // several short moves cost the same; otherwise the DP
-                            // would merge steps to collect fewer per-segment charges.
-                            const int tPrev = std::clamp(
-                                tStart + static_cast<int>(std::round(cur.accumTime)), tStart, tEnd);
-                            const double sRefPrev = sampleOriginSecondAt(origin, tPrev);
-                            const double refMmPrev = std::clamp(
-                                std::clamp(sRefPrev, 0.0, 100.0) / 100.0 * mt, mmLo, mmHi);
-                            const double localOriginSpeed = (segMs > 1.0)
-                                ? std::abs(refMmActual - refMmPrev) / (segMs / 1000.0)
-                                : 0.0;
+                            // Shape error: evaluate reference at the ACTUAL accumulated
+                            // time, not the uniform step grid. This is critical when
+                            // hold segments are present: the uniform grid (tk) would
+                            // advance by 1 step regardless of whether the device moved
+                            // or held, producing a wrong target position.
+                            const int tActual = std::clamp(
+                                tStart + static_cast<int>(std::round(newAccum)), tStart, tEnd);
+                            const double sRefActual = sampleOriginSecondAt(origin, tActual);
+                            const double refMmActual = std::clamp(
+                                std::clamp(sRefActual, 0.0, 100.0) / 100.0 * mt, mmLo, mmHi);
+                            const double shapeErr = gridMm[pNext] - refMmActual;
 
-                            const double speedErr = vOfSpeed[sNext] - localOriginSpeed;
-                            speedProfileCost =
-                                1.5 * (speedErr * speedErr) * (segMs / 1000.0);
-
-                            // Smooth peak: additional penalty above maxEndSpeed
-                            // on the last 2 segments to force gradual decel.
-                            if (isSmoothPeak && (k == numSteps || k == numSteps - 1))
+                            // Time error: only check on the FINAL step. Intermediate
+                            // steps (including hold segments where pNext == pPrev)
+                            // would get a spurious penalty because targetTimeAtGridPos
+                            // is unchanged while newAccum grows. This forced the DP
+                            // to avoid intermediate holds and pack time error into the
+                            // final step.
+                            double timeCost = 0.0;
+                            if (k == numSteps)
                             {
-                                if (sNext > maxEndSpeed)
-                                    smoothPeakCost = 10.0 * (sNext - maxEndSpeed) * (sNext - maxEndSpeed);
+                                const double timeErr = newAccum - totalMs;
+                                timeCost = wTime * 5.0 * (timeErr * timeErr);
                             }
-                        }
 
-                        const double stepCost =
-                            wShape * (shapeErr * shapeErr) +
-                            timeCost +
-                            wJerk * (dv * dv) +
-                            speedProfileCost +
-                            smoothPeakCost +
-                            finalHoldCost;
-
-                        DpNode& nxt = dp[k][pNext][sNext];
-                        if (cur.cost + stepCost < nxt.cost)
-                        {
-                            nxt.cost = cur.cost + stepCost;
-                            nxt.accumTime = newAccum;
-                            nxt.prevPosIdx = pPrev;
-                            nxt.prevSpeed = sPrev;
-                        }
-                    };
-
-                    if (prevIsHold)
-                    {
-                        // Leaving a hold: any real speed is allowed (no gear
-                        // ladder), no jerk penalty on the stop boundary.
-                        for (int pNext = pNextBegin; pNext < pNextEnd; pNext++)
-                        {
-                            if (pNext == pPrev) continue; // hold -> hold below
-                            // Strict monotonicity for move segments
-                            if (directionUp && grid[pNext] <= grid[pPrev]) continue;
-                            if (!directionUp && grid[pNext] >= grid[pPrev]) continue;
-
-                            for (int sNext = 0; sNext <= maxSafeSpeed; sNext++)
+                            // Speed-profile penalty: kept near-zero. The S-curve
+                            // shape is already encoded in targetTimeAtGridPos
+                            // (non-uniform time targets per grid position), so a
+                            // strong speed penalty only fights the time term and
+                            // inflates the accumulated duration.
+                            double speedProfileCost = 0.0;
+                            double smoothPeakCost = 0.0;
+                            double finalHoldCost = 0.0;
+                            if (sNext >= S && k == numSteps && penalizeFinalHold)
                             {
-                                const double segMs = calcSegmentTimeMs(
-                                    positions, speeds, grid[pPrev], grid[pNext], sNext);
-                                relax(pNext, sNext, segMs, 0.0);
+                                // A hold as the final segment is a "free lunch"
+                                // (near-zero shape/time error under the x5 final-step
+                                // weight), so the DP tends to park at the end position.
+                                // Penalize it when the reference is still moving at
+                                // the end of the stroke. The penalty is calibrated to
+                                // the 70 ms end-deviation acceptance threshold: the
+                                // DP takes the final hold only when the no-hold final
+                                // time error would exceed ~70 ms. Scaling it by the
+                                // whole step duration instead (idealStepMs) made the
+                                // penalty dominate even legitimate >70 ms corrections
+                                // on long slow strokes and blocked the end hold.
+                                finalHoldCost = wTime * 5.0 * 70.0 * 70.0;
                             }
-                        }
-                        // hold -> hold (extend the pause with any variant)
-                        if (H > 0 && pPrev >= pNextBegin)
-                        {
-                            for (int h = 0; h < H; h++)
-                                relax(pPrev, S + h, holdDur[h], 0.0);
-                        }
-                    }
-                    else
-                    {
-                        // Gear ladder between real speed states
-                        const int sMin = std::max(0, sPrev - maxDeltaS);
-                        const int sMax = std::min(maxSafeSpeed, sPrev + maxDeltaS);
-
-                        for (int pNext = pNextBegin; pNext < pNextEnd; pNext++)
-                        {
-                            if (pNext == pPrev)
+                            if (sNext < S)
                             {
-                                // move -> hold (start a pause)
-                                if (H > 0)
+                                // Speed-profile penalty: compare the device speed against
+                                // the ACTUAL local reference speed over this segment's real
+                                // time interval [tPrev, tActual]. This matters most in a
+                                // move/hold "staircase": the DP used to over-hold (a longer
+                                // pause lowers the instantaneous shape error) and then jump
+                                // to a high speed to catch up the time. The local reference
+                                // speed stays low (~the original slope), so a large speed
+                                // jump is now strongly penalized, while a slow-but-steady
+                                // speed 0 segment stays cheap.
+                                // The cost is integrated over the segment duration
+                                // (w * speedErr^2 * duration) so that one long move and
+                                // several short moves cost the same; otherwise the DP
+                                // would merge steps to collect fewer per-segment charges.
+                                const int tPrev = std::clamp(
+                                    tStart + static_cast<int>(std::round(cur.accumTime)), tStart, tEnd);
+                                const double sRefPrev = sampleOriginSecondAt(origin, tPrev);
+                                const double refMmPrev = std::clamp(
+                                    std::clamp(sRefPrev, 0.0, 100.0) / 100.0 * mt, mmLo, mmHi);
+                                const double localOriginSpeed = (segMs > 1.0)
+                                    ? std::abs(refMmActual - refMmPrev) / (segMs / 1000.0)
+                                    : 0.0;
+
+                                const double speedErr = vOfSpeed[sNext] - localOriginSpeed;
+                                speedProfileCost =
+                                    1.5 * (speedErr * speedErr) * (segMs / 1000.0);
+
+                                // Smooth peak: additional penalty above maxEndSpeed
+                                // on the last 2 segments to force gradual decel.
+                                if (isSmoothPeak && (k == numSteps || k == numSteps - 1))
                                 {
-                                    for (int h = 0; h < H; h++)
-                                        relax(pPrev, S + h, holdDur[h], 0.0);
+                                    if (sNext > maxEndSpeed)
+                                        smoothPeakCost = 10.0 * (sNext - maxEndSpeed) * (sNext - maxEndSpeed);
                                 }
-                                continue;
                             }
 
-                            // Strict monotonicity: every move segment must advance
-                            // the device position (pNext != pPrev).
-                            if (directionUp && grid[pNext] <= grid[pPrev]) continue;
-                            if (!directionUp && grid[pNext] >= grid[pPrev]) continue;
+                            const double stepCost =
+                                wShape * (shapeErr * shapeErr) +
+                                timeCost +
+                                wJerk * (dv * dv) +
+                                speedProfileCost +
+                                smoothPeakCost +
+                                finalHoldCost;
 
-                            for (int sNext = sMin; sNext <= sMax; sNext++)
+                            DpNode& nxt = dp[k][pNext][sNext][nextConsec];
+                            if (cur.cost + stepCost < nxt.cost)
                             {
-                                const double segMs = calcSegmentTimeMs(
-                                    positions, speeds, grid[pPrev], grid[pNext], sNext);
-                                const double dv = (k == 1)
-                                    ? 0.0
-                                    : (vOfSpeed[sNext] - vOfSpeed[sPrev]);
-                                relax(pNext, sNext, segMs, dv);
+                                nxt.cost = cur.cost + stepCost;
+                                nxt.accumTime = newAccum;
+                                nxt.prevPosIdx = pPrev;
+                                nxt.prevSpeed = sPrev;
+                                nxt.prevConsec = curConsec;
+                            }
+                        };
+
+                        if (prevIsHold)
+                        {
+                            // Leaving a hold: any real speed is allowed (no gear
+                            // ladder), no jerk penalty on the stop boundary.
+                            for (int pNext = pNextBegin; pNext < pNextEnd; pNext++)
+                            {
+                                if (pNext == pPrev) continue; // hold -> hold below
+                                // Strict monotonicity for move segments
+                                if (directionUp && grid[pNext] <= grid[pPrev]) continue;
+                                if (!directionUp && grid[pNext] >= grid[pPrev]) continue;
+
+                                for (int sNext = 0; sNext <= maxSafeSpeed; sNext++)
+                                {
+                                    const double segMs = calcSegmentTimeMs(
+                                        positions, speeds, grid[pPrev], grid[pNext], sNext);
+                                    // Consecutive-move constraint (H > 0 only)
+                                    if (effectiveMinMoveMs > 0.0 && segMs < effectiveMinMoveMs)
+                                        continue;
+                                    // Absolute minimum segment duration (unconditional)
+                                    if (minSegMs > 0.0 && segMs < minSegMs)
+                                        continue;
+                                    const int nextConsec = curConsec + 1;
+                                    if (nextConsec > maxConsecLimit)
+                                        continue;
+                                    relax(pNext, sNext, segMs, 0.0, nextConsec);
+                                }
+                            }
+                            // hold -> hold (extend the pause with any variant)
+                            if (H > 0 && pPrev >= pNextBegin)
+                            {
+                                for (int h = 0; h < H; h++)
+                                    relax(pPrev, S + h, holdDur[h], 0.0, 0);
+                            }
+                        }
+                        else
+                        {
+                            // Gear ladder between real speed states
+                            const int sMin = std::max(0, sPrev - maxDeltaS);
+                            const int sMax = std::min(maxSafeSpeed, sPrev + maxDeltaS);
+
+                            for (int pNext = pNextBegin; pNext < pNextEnd; pNext++)
+                            {
+                                if (pNext == pPrev)
+                                {
+                                    // move -> hold (start a pause)
+                                    if (H > 0)
+                                    {
+                                        for (int h = 0; h < H; h++)
+                                            relax(pPrev, S + h, holdDur[h], 0.0, 0);
+                                    }
+                                    continue;
+                                }
+
+                                // Strict monotonicity: every move segment must advance
+                                // the device position (pNext != pPrev).
+                                if (directionUp && grid[pNext] <= grid[pPrev]) continue;
+                                if (!directionUp && grid[pNext] >= grid[pPrev]) continue;
+
+                                for (int sNext = sMin; sNext <= sMax; sNext++)
+                                {
+                                    const double segMs = calcSegmentTimeMs(
+                                        positions, speeds, grid[pPrev], grid[pNext], sNext);
+                                    // Consecutive-move constraint (H > 0 only)
+                                    if (effectiveMinMoveMs > 0.0 && segMs < effectiveMinMoveMs)
+                                        continue;
+                                    // Absolute minimum segment duration (unconditional)
+                                    if (minSegMs > 0.0 && segMs < minSegMs)
+                                        continue;
+                                    const int nextConsec = curConsec + 1;
+                                    if (nextConsec > maxConsecLimit)
+                                        continue;
+                                    const double dv = (k == 1)
+                                        ? 0.0
+                                        : (vOfSpeed[sNext] - vOfSpeed[sPrev]);
+                                    relax(pNext, sNext, segMs, dv, nextConsec);
+                                }
                             }
                         }
                     }
@@ -815,15 +870,21 @@ namespace FredorchSplinePlanner
             }
         }
 
-        // Select the best final node at posIdx = P-1
+        // Select the best final node at posIdx = P-1 (scan all speed and
+        // consecutive-move states)
         int bestFinalSpeed = -1;
+        int bestFinalConsec = 0;
         double bestFinalCost = std::numeric_limits<double>::infinity();
         for (int s = 0; s < ST; s++)
         {
-            if (dp[numSteps][P - 1][s].cost < bestFinalCost)
+            for (int c = 0; c <= maxConsecLimit; c++)
             {
-                bestFinalCost = dp[numSteps][P - 1][s].cost;
-                bestFinalSpeed = s;
+                if (dp[numSteps][P - 1][s][c].cost < bestFinalCost)
+                {
+                    bestFinalCost = dp[numSteps][P - 1][s][c].cost;
+                    bestFinalSpeed = s;
+                    bestFinalConsec = c;
+                }
             }
         }
         if (bestFinalSpeed < 0) return false;
@@ -832,9 +893,10 @@ namespace FredorchSplinePlanner
         std::vector<Segment> segs(numSteps);
         int curP = P - 1;
         int curS = bestFinalSpeed;
+        int curConsec = bestFinalConsec;
         for (int k = numSteps; k >= 1; k--)
         {
-            const DpNode& node = dp[k][curP][curS];
+            const DpNode& node = dp[k][curP][curS][curConsec];
             const int prevP = node.prevPosIdx;
             const int prevS = node.prevSpeed;
 
@@ -848,6 +910,7 @@ namespace FredorchSplinePlanner
 
             curP = prevP;
             curS = prevS;
+            curConsec = node.prevConsec;
         }
 
         outSegments = std::move(segs);
