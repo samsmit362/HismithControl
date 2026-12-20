@@ -1,6 +1,6 @@
 // ThreadAffinity.h
 //
-// Runtime thread-affinity helper for HismithControl.
+// Runtime thread-affinity helper for MultiDriveFunscriptPlayer.
 //
 // Purpose
 // -------

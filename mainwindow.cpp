@@ -262,11 +262,10 @@ MainWindow::MainWindow(QWidget *parent)
     connect(ui->testButtonFredorchF21S, &QPushButton::released, this, &MainWindow::handleTestButtonFredorchF21S);
     connect(ui->testConnectToFredorch, &QPushButton::released, this, &MainWindow::handleTestConnectToFredorch);
     connect(ui->testDisconnectFromFredorch, &QPushButton::released, this, &MainWindow::handleTestDisconnectFromFredorch);
-    connect(ui->testFredorchStop, &QPushButton::released, this, &MainWindow::handleTestFredorchStop);
-    connect(ui->testFredorchStartProgramMode, &QPushButton::released, this, &MainWindow::handleTestFredorchStartProgramMode);
     connect(ui->testFredorchMoveToForward, &QPushButton::released, this, &MainWindow::handleTestFredorchMoveToForward);
     connect(ui->testFredorchMoveToBackward, &QPushButton::released, this, &MainWindow::handleTestFredorchMoveToBackward);
     connect(ui->testCameraButton, &QPushButton::released, this, &MainWindow::handleTestCameraButton);
+    connect(ui->testCameraWithFredorchF21S, &QPushButton::released, this, &MainWindow::handleTestCameraWithFredorchF21S);
     connect(ui->refreshDevices, &QPushButton::released, this, &MainWindow::handleRefreshDevicesButton);
     connect(ui->getPerformance, &QPushButton::released, this, &MainWindow::handleGetPerformance);
     connect(ui->getStatistics, &QPushButton::released, this, &MainWindow::handleGetStatistics);
@@ -277,6 +276,11 @@ MainWindow::MainWindow(QWidget *parent)
 
     connect(ui->speedLimit, SIGNAL(textChanged(const QString&)), this, SLOT(handleSpeedLimitChanged()));
     connect(ui->minRelativeMove, SIGNAL(textChanged(const QString&)), this, SLOT(handleMinRelativeMoveChanged()));
+    connect(ui->maxDevicePos, SIGNAL(textChanged(const QString&)), this, SLOT(handleMaxDevicePosChanged()));
+    connect(ui->maxSegments, SIGNAL(textChanged(const QString&)), this, SLOT(handleMaxSegmentsChanged()));
+    connect(ui->maxSegmentsBetweenPlateaus, SIGNAL(textChanged(const QString&)), this, SLOT(handleMaxSegmentsBetweenPlateausChanged()));
+    connect(ui->minSegmentDurationForwardMs, SIGNAL(textChanged(const QString&)), this, SLOT(handleMinSegmentDurationForwardMsChanged()));
+    connect(ui->minSegmentDurationBackwardMs, SIGNAL(textChanged(const QString&)), this, SLOT(handleMinSegmentDurationBackwardMsChanged()));
 
     connect(ui->modifyFunscript, SIGNAL(stateChanged(int)), this, SLOT(handleModifyFunscriptChanged()));
     connect(ui->functionsMoveVariants, SIGNAL(editTextChanged(const QString&)), this, SLOT(handleFunctionsMoveVariantsChanged(const QString&)));
@@ -347,8 +351,8 @@ MainWindow::MainWindow(QWidget *parent)
     trayIcon->setIcon(icon);
     setWindowIcon(icon);
 
-    trayIcon->setToolTip(QString("Hismith Control With Funscript v") + g_cur_version);
-    setWindowTitle(QString("Hismith Control With Funscript v") + g_cur_version);
+    trayIcon->setToolTip(QString("Multi-Drive Funscript Player v") + g_cur_version);
+    setWindowTitle(QString("Multi-Drive Funscript Player v") + g_cur_version);
 
     QIcon iconOpenFunscript(":/images/folder.png");
     ui->openFunscript->setIcon(iconOpenFunscript);
@@ -364,10 +368,21 @@ MainWindow::MainWindow(QWidget *parent)
     ui->DeviceConnectionTypes->addItem(g_winrt_ble);
     ui->DeviceConnectionTypes->addItem(g_intiface);
 
+    ui->TargetDevices->clear();
+    ui->TargetDevices->addItem("Hismith");
+    ui->TargetDevices->addItem("Fredorch F21S");
+
+    connect(ui->tabWidgetForDeviceTypes, &QTabWidget::currentChanged, this, [this](int index) {
+        ui->TargetDevices->setCurrentIndex(index);
+        });
+
     // Allocate the BLE manager ONCE for the lifetime of the program.
     // All calls into it are now synchronous; the only signals we use from it
     // are convenience ones (deviceConnected / errorOccurred) for log output.
-    m_bleManager = new WinRtBleManager(this);
+    // parent = nullptr because the manager owns a dedicated QThread and
+    // must be moved to it (a parented QObject cannot be moved).
+    // We explicitly delete it in ~MainWindow() before delete ui.
+    m_bleManager = new WinRtBleManager(nullptr);
 
     // Allocate the Fredorch F21S Program Mode controller ONCE for the
     // lifetime of the program. It sits on top of m_bleManager and is the
@@ -862,6 +877,16 @@ bool MainWindow::fredorch_waitForBleNotifications(int timeoutMs)
     return m_fredorch->waitForBleNotifications(timeoutMs);
 }
 
+bool MainWindow::fredorch_waitForPendingEchoes(int timeoutMs)
+{
+    if (!m_fredorch)
+    {
+        qWarning().noquote() << "[ECHO WAIT] fredorch_waitForPendingEchoes: m_fredorch is null";
+        return false;
+    }
+    return m_fredorch->waitForPendingEchoes(timeoutMs);
+}
+
 bool MainWindow::fredorch_startLoopRange(int posA, int posB, int speed)
 {
     if (!m_fredorch)
@@ -927,9 +952,7 @@ void MainWindow::handleCheckFunscript()
             funscript = QDir::toNativeSeparators(info.path() + "/" + info.completeBaseName() + ".funscript");
         }
 
-        QString currentTabName = ui->tabWidgetForDeviceTypes->tabText(ui->tabWidgetForDeviceTypes->currentIndex());
-
-        if (currentTabName == "Hismith")
+        if (ui->TargetDevices->currentText() == "Hismith")
         {
             speeds_data all_speeds_data;
             get_speed_statistics_data(all_speeds_data);
@@ -953,9 +976,8 @@ void MainWindow::handleCheckFunscript()
         }
         else
         {
-            QString result_details;
-            fredorch_data fd;
-            bool res = get_fredorch_statistics_data(fd);
+            QString result_details, warnings_details;
+            bool res = get_fredorch_statistics_data(g_fd);
 
             if (!res)
             {
@@ -973,17 +995,28 @@ void MainWindow::handleCheckFunscript()
                         std::vector<fredorch_splined_data> result;
                         bool genOk;
 
-                        genOk = generate_fredorch_splined_funscript(ffd, ffd.strokes_info[id].stroke_begin_id,
+                        genOk = generate_fredorch_splined_funscript(ffd,
+                            ffd.strokes_info[id].stroke_begin_id,
                             ffd.funscript_data[ffd.strokes_info[id].stroke_begin_id].first,
                             -1,
                             ffd.strokes_info[id].stroke_end_id,
-                            fd, g_max_device_pos, 1, g_max_segments, g_max_segments_between_plateaus,
+                            g_fd,
+                            g_max_device_pos,
+                            1, g_max_segments, g_max_segments_between_plateaus,
                             g_min_move_duration_near_plateau_planned_ms, g_min_plateau_planned_ms, g_min_stroke_duration_planned_ms,
                             g_max_hold_zone_epsilon, g_min_segment_duration_forward_ms, g_min_segment_duration_backward_ms, result, &error_details);
 
                         if (genOk)
                         {
                             splined_data.append_range(result);
+
+                            error_details = error_details.split('\n')
+                                .filter("warning", Qt::CaseInsensitive)
+                                .join('\n');
+                            if (error_details.size() > 0)
+                            {
+                                warnings_details += "----------\n" + error_details + "\n----------\n";
+                            }
                         }
                         else
                         {
@@ -997,9 +1030,14 @@ void MainWindow::handleCheckFunscript()
                     {
                         save_splined_funscript(g_root_dir + "\\res_data\\" + info.completeBaseName() + ".splined.funscript", splined_data,
                             				ffd.funscript_data[0].first,
-                                            FredorchSplinePlanner::devPosForSecond(fd.positions_data, ffd.funscript_data[0].second, g_max_device_pos),
-                            				fd);
+                                            FredorchSplinePlanner::devPosForSecond(g_fd.positions_data, ffd.funscript_data[0].second, g_max_device_pos),
+                            				g_fd);
                         save_splined_data_csv(g_root_dir + "\\res_data\\" + info.completeBaseName() + ".splined_data.csv", splined_data);
+
+                        if (warnings_details.size() > 0)
+                        {
+                            result_details = QString("generate_fredorch_splined_funscript(...) with warnings:\n") + warnings_details;
+                        }
                     }
                     else
                     {
@@ -1034,6 +1072,10 @@ MainWindow::~MainWindow()
     g_high_precision_timer_guard.Stop();
     trayIcon->hide();
     UnregisterHotKey((HWND)this->window()->winId(), HOTKEY_PAUSE_ID);
+    // Must delete before ui — the BLE manager owns a QThread that is
+    // stopped in its destructor (quit + wait).
+    delete m_bleManager;
+    m_bleManager = nullptr;
     delete ui;
 }
 
@@ -1083,6 +1125,7 @@ void MainWindow::handleTestButtonFredorchF21S()
 
 void MainWindow::handleTestConnectToFredorch()
 {
+    show_msg("", 0, MessageType::Clean);
     show_msg("Test Connect To Fredorch", 2000, MessageType::Always);
 
     int cur_idx = ui->Devices->currentIndex();
@@ -1107,52 +1150,56 @@ void MainWindow::handleTestConnectToFredorch()
 
 void MainWindow::handleTestDisconnectFromFredorch()
 {
+    show_msg("", 0, MessageType::Clean);
     show_msg("Test Disconnect From Fredorch", 2000, MessageType::Always);
     disconnect_from_fredorch();
 }
 
-void MainWindow::handleTestFredorchStop()
-{
-    show_msg("Test Fredorch Stop", 2000, MessageType::Always);
-
-    if (!m_fredorch || !m_fredorch->isConnected())
-    {
-        error_msg("Test Fredorch Stop: Fredorch is not connected");
-        return;
-    }
-
-    if (!fredorch_stop())
-    {
-        error_msg("Test Fredorch Stop: failed");
-    }
-}
-
-void MainWindow::handleTestFredorchStartProgramMode()
-{
-    show_msg("Test Fredorch Start Program Mode", 2000, MessageType::Always);
-
-    if (!m_fredorch || !m_fredorch->isConnected())
-    {
-        error_msg("Test Fredorch Start Program Mode: Fredorch is not connected");
-        return;
-    }
-
-    if (!fredorch_startProgramMode())
-    {
-        error_msg("Test Fredorch Start Program Mode: failed");
-    }
-}
-
 void MainWindow::handleTestFredorchMoveToForward()
 {
-    /*show_msg("", 0, MessageType::Clean);
+    show_msg("", 0, MessageType::Clean);
     show_msg("Test Fredorch Move To Forward", 2000, MessageType::Always);
 
     if (!m_fredorch || !m_fredorch->isConnected())
     {
         error_msg("Test Fredorch Move To Forward: Fredorch is not connected");
         return;
-    }*/
+    }
+
+    if (!fredorch_Pause())
+    {
+        error_msg("fredorch_Pause() failed");
+        return;
+    }
+
+    if (!fredorch_moveTo(0, {
+        {g_max_device_pos, 5, g_max_device_pos, 5},
+        FredorchF21sController::FREDORCH_EMPTY_SLOT,
+        FredorchF21sController::FREDORCH_EMPTY_SLOT,
+        FredorchF21sController::FREDORCH_EMPTY_SLOT,
+        FredorchF21sController::FREDORCH_EMPTY_SLOT,
+        FredorchF21sController::FREDORCH_EMPTY_SLOT,
+        FredorchF21sController::FREDORCH_EMPTY_SLOT,
+        FredorchF21sController::FREDORCH_EMPTY_SLOT,
+        FredorchF21sController::FREDORCH_EMPTY_SLOT,
+        FredorchF21sController::FREDORCH_EMPTY_SLOT,
+        }))
+    {
+        error_msg("fredorch_moveTo(...) failed");
+        return;
+    }
+
+    if (!fredorch_LoopOff())
+    {
+        error_msg("fredorch_LoopOff() failed");
+        return;
+    }
+
+    if (!fredorch_Play())
+    {
+        error_msg("fredorch_Play() failed");
+        return;
+    }
 
    /* if (!fredorch_startFreeMode())
     {
@@ -1179,71 +1226,71 @@ void MainWindow::handleTestFredorchMoveToForward()
     [step slot 6:speed1 = 0, pos1 = 0, speed2 = 0, pos2 = 0, repeat = 0]*/
 
 
-    int cur_idx = ui->Devices->currentIndex();
-    if (cur_idx < 0 || cur_idx >= ui->Devices->count())
-    {
-        error_msg("No BLE device selected in the device list.\nPlease press \"Refresh Devices\" first.");
-        return;
-    }
+    //int cur_idx = ui->Devices->currentIndex();
+    //if (cur_idx < 0 || cur_idx >= ui->Devices->count())
+    //{
+    //    error_msg("No BLE device selected in the device list.\nPlease press \"Refresh Devices\" first.");
+    //    return;
+    //}
 
-    uint64_t ble_address = ui->Devices->itemData(cur_idx).toULongLong();
-    if (ble_address == 0)
-    {
-        error_msg("Invalid BLE address stored in the device list.\nPlease press \"Refresh Devices\" first.");
-        return;
-    }
-    // Capture the display label of the selected device (e.g.
-    // "Fredorch F21S (YXlinksSPP)"). It is used for NAME-based matching when the
-    // stored MAC is not seen again in a re-scan after a link loss.
-    const QString ble_device_name = ui->Devices->itemText(cur_idx);
+    //uint64_t ble_address = ui->Devices->itemData(cur_idx).toULongLong();
+    //if (ble_address == 0)
+    //{
+    //    error_msg("Invalid BLE address stored in the device list.\nPlease press \"Refresh Devices\" first.");
+    //    return;
+    //}
+    //// Capture the display label of the selected device (e.g.
+    //// "Fredorch F21S (YXlinksSPP)"). It is used for NAME-based matching when the
+    //// stored MAC is not seen again in a re-scan after a link loss.
+    //const QString ble_device_name = ui->Devices->itemText(cur_idx);
 
-    //-----------------------------------------------------
-    // Connecting to Fredorch F21S
-    // (the controller sends the Program Mode init sequence on connect)
+    ////-----------------------------------------------------
+    //// Connecting to Fredorch F21S
+    //// (the controller sends the Program Mode init sequence on connect)
 
-    qDebug().noquote() << QString("run_fredorch_funscript: connect_to_fredorch");
-    if (!connect_to_fredorch(QString::number(ble_address, 16)))
-    {
-        error_msg("Test Connect To Fredorch: failed");
-        return;
-    }
+    //qDebug().noquote() << QString("run_fredorch_funscript: connect_to_fredorch");
+    //if (!connect_to_fredorch(QString::number(ble_address, 16)))
+    //{
+    //    error_msg("Test Connect To Fredorch: failed");
+    //    return;
+    //}
 
-    // BLE notification pipeline stability probe: after a warm-reconnect the
-    // YXlinksSPP bridge's FFB2 notification pipeline enters a repeating
-    // silence/burst cycle lasting ~18 s. Wait for STABLE activity before
-    // sending any move/play commands.
-    if (!fredorch_waitForBleNotifications())
-    {
-        error_msg("BLE notification pipeline probe timed out.\nThe device may not respond to commands.");
-        disconnect_from_fredorch();
-        return;
-    }
+    //// BLE notification pipeline stability probe: after a warm-reconnect the
+    //// YXlinksSPP bridge's FFB2 notification pipeline enters a repeating
+    //// silence/burst cycle lasting ~18 s. Wait for STABLE activity before
+    //// sending any move/play commands.
+    //if (!fredorch_waitForBleNotifications())
+    //{
+    //    error_msg("BLE notification pipeline probe timed out.\nThe device may not respond to commands.");
+    //    disconnect_from_fredorch();
+    //    return;
+    //}
 
-    if (!fredorch_moveTo(0, {
-        {30, 7, 0, 7},
-        FredorchF21sController::FREDORCH_EMPTY_SLOT,
-        FredorchF21sController::FREDORCH_EMPTY_SLOT,
-        FredorchF21sController::FREDORCH_EMPTY_SLOT,
-        FredorchF21sController::FREDORCH_EMPTY_SLOT,
-        FredorchF21sController::FREDORCH_EMPTY_SLOT,
-        FredorchF21sController::FREDORCH_EMPTY_SLOT,
-        FredorchF21sController::FREDORCH_EMPTY_SLOT,
-        FredorchF21sController::FREDORCH_EMPTY_SLOT,
-        FredorchF21sController::FREDORCH_EMPTY_SLOT,
-        }))
-    {
-        error_msg("fredorch_moveTo(...) failed");
-        return;
-    }
+    //if (!fredorch_moveTo(0, {
+    //    {30, 7, 0, 7},
+    //    FredorchF21sController::FREDORCH_EMPTY_SLOT,
+    //    FredorchF21sController::FREDORCH_EMPTY_SLOT,
+    //    FredorchF21sController::FREDORCH_EMPTY_SLOT,
+    //    FredorchF21sController::FREDORCH_EMPTY_SLOT,
+    //    FredorchF21sController::FREDORCH_EMPTY_SLOT,
+    //    FredorchF21sController::FREDORCH_EMPTY_SLOT,
+    //    FredorchF21sController::FREDORCH_EMPTY_SLOT,
+    //    FredorchF21sController::FREDORCH_EMPTY_SLOT,
+    //    FredorchF21sController::FREDORCH_EMPTY_SLOT,
+    //    }))
+    //{
+    //    error_msg("fredorch_moveTo(...) failed");
+    //    return;
+    //}
 
-    fredorch_LoopOff();
-    fredorch_Play();
+    //fredorch_LoopOff();
+    //fredorch_Play();
 
-    //std::this_thread::sleep_for(std::chrono::milliseconds(7000));
-    event_pump_pause(7000);
-    //fredorch_Pause();
+    ////std::this_thread::sleep_for(std::chrono::milliseconds(7000));
+    //event_pump_pause(7000);
+    ////fredorch_Pause();
 
-    disconnect_from_fredorch();
+    //disconnect_from_fredorch();
 
     /*static bool first_run = true;
 
@@ -1373,29 +1420,44 @@ void MainWindow::handleTestFredorchMoveToBackward()
 
     if (!m_fredorch || !m_fredorch->isConnected())
     {
-        error_msg("Test Fredorch Move To Backward: Fredorch is not connected");
+        error_msg("Test Fredorch Move To Forward: Fredorch is not connected");
+        return;
+    }
+
+    if (!fredorch_Pause())
+    {
+        error_msg("fredorch_Pause() failed");
         return;
     }
 
     if (!fredorch_moveTo(0, {
-    {30, 7, 0, 7},
-    FredorchF21sController::FREDORCH_EMPTY_SLOT,
-    FredorchF21sController::FREDORCH_EMPTY_SLOT,
-    FredorchF21sController::FREDORCH_EMPTY_SLOT,
-    FredorchF21sController::FREDORCH_EMPTY_SLOT,
-    FredorchF21sController::FREDORCH_EMPTY_SLOT,
-    FredorchF21sController::FREDORCH_EMPTY_SLOT,
-    FredorchF21sController::FREDORCH_EMPTY_SLOT,
-    FredorchF21sController::FREDORCH_EMPTY_SLOT,
-    FredorchF21sController::FREDORCH_EMPTY_SLOT,
+        {0, 5, 0, 5},
+        FredorchF21sController::FREDORCH_EMPTY_SLOT,
+        FredorchF21sController::FREDORCH_EMPTY_SLOT,
+        FredorchF21sController::FREDORCH_EMPTY_SLOT,
+        FredorchF21sController::FREDORCH_EMPTY_SLOT,
+        FredorchF21sController::FREDORCH_EMPTY_SLOT,
+        FredorchF21sController::FREDORCH_EMPTY_SLOT,
+        FredorchF21sController::FREDORCH_EMPTY_SLOT,
+        FredorchF21sController::FREDORCH_EMPTY_SLOT,
+        FredorchF21sController::FREDORCH_EMPTY_SLOT,
         }))
     {
         error_msg("fredorch_moveTo(...) failed");
         return;
     }
 
-    fredorch_LoopOff();
-    fredorch_Play();
+    if (!fredorch_LoopOff())
+    {
+        error_msg("fredorch_LoopOff() failed");
+        return;
+    }
+
+    if (!fredorch_Play())
+    {
+        error_msg("fredorch_Play() failed");
+        return;
+    }
 
     /*
     qDebug().noquote() << "handleTestFredorchMoveToBackward: fredorch_LoopOff";
@@ -1520,6 +1582,12 @@ void MainWindow::handleTestCameraButton()
     test_camera();
 }
 
+void MainWindow::handleTestCameraWithFredorchF21S()
+{
+    g_stop_run = false;
+    test_camera_with_fredorch_f21s();
+}
+
 void MainWindow::handleSaveSettings()
 {
     SaveSettings();
@@ -1538,6 +1606,31 @@ void MainWindow::handleSpeedLimitChanged()
 void MainWindow::handleMinRelativeMoveChanged()
 {
     g_min_funscript_relative_move = ui->minRelativeMove->text().toInt();
+}
+
+void MainWindow::handleMaxDevicePosChanged()
+{
+    g_max_device_pos.store(ui->maxDevicePos->text().toInt());
+}
+
+void MainWindow::handleMaxSegmentsChanged()
+{
+    g_max_segments = ui->maxSegments->text().toInt();
+}
+
+void MainWindow::handleMaxSegmentsBetweenPlateausChanged()
+{
+    g_max_segments_between_plateaus = ui->maxSegmentsBetweenPlateaus->text().toInt();
+}
+
+void MainWindow::handleMinSegmentDurationForwardMsChanged()
+{
+    g_min_segment_duration_forward_ms = ui->minSegmentDurationForwardMs->text().toInt();
+}
+
+void MainWindow::handleMinSegmentDurationBackwardMsChanged()
+{
+    g_min_segment_duration_backward_ms = ui->minSegmentDurationBackwardMs->text().toInt();
 }
 
 void MainWindow::handleModifyFunscriptChanged()
@@ -1823,7 +1916,7 @@ void MainWindow::refreshDevices(bool show_msgs)
             // connect_to_hismith() can read it back later via itemData().
             ui->Devices->addItem(displayName, QVariant::fromValue(d.address));
 
-            if (!g_hismith_device_name.isEmpty() && (d.name.contains(g_hismith_device_name) || displayName.contains(g_hismith_device_name)))
+            if (!g_linear_actuator_device_name.isEmpty() && (d.name.contains(g_linear_actuator_device_name) || displayName.contains(g_linear_actuator_device_name)))
             {
                 ui->Devices->setCurrentIndex(ui->Devices->count() - 1);
             }
@@ -1849,7 +1942,7 @@ void MainWindow::refreshDevices(bool show_msgs)
         for (DeviceClass& dev : g_myDevices)
         {
             ui->Devices->addItem(dev.deviceName.c_str());
-            if (QString(dev.deviceName.c_str()).contains(g_hismith_device_name))
+            if (QString(dev.deviceName.c_str()).contains(g_linear_actuator_device_name))
             {
                 ui->Devices->setCurrentIndex(ui->Devices->count() - 1);
             }
@@ -1915,10 +2008,10 @@ void MainWindow::handleFunscriptTimeShiftDownStart()
 
 void MainWindow::handleMaxDevicePosUpStart()
 {
-    if (g_work_in_progress && !g_initial_start)
+    if (g_work_in_progress && !g_initial_start && g_funscript_fredorch && g_fd.positions_data.size() > 0)
     {
         std::unique_lock lk(g_update_mutex);
-        if (g_max_device_pos < 150)
+        if (g_max_device_pos < g_fd.positions_data.back().first)
         {
             g_max_device_pos += 10;
             show_msg(QString("Max Device Pos (Up): %1")
@@ -1929,10 +2022,10 @@ void MainWindow::handleMaxDevicePosUpStart()
 
 void MainWindow::handleMaxDevicePosDownStart()
 {
-    if (g_work_in_progress && !g_initial_start)
+    if (g_work_in_progress && !g_initial_start && g_funscript_fredorch)
     {
         std::unique_lock lk(g_update_mutex);
-        if (g_max_device_pos > 30)
+        if (g_max_device_pos > 10)
         {
             g_max_device_pos -= 10;
             show_msg(QString("Max Device Pos (Down): %1")

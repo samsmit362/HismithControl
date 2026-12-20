@@ -384,8 +384,7 @@ bool FredorchF21sController::connectWithAddress(uint64_t deviceAddress)
         while (m_initSeqDone.load(std::memory_order_acquire) <= initDoneBefore
                && std::chrono::steady_clock::now() < doneDeadline)
         {
-            QCoreApplication::processEvents();
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
 
         // 2. Wait until all queued writes of this attempt have reported
@@ -398,8 +397,7 @@ bool FredorchF21sController::connectWithAddress(uint64_t deviceAddress)
         while (m_bleManager->inFlightWriteCount() > 0
                && std::chrono::steady_clock::now() < flushDeadline)
         {
-            QCoreApplication::processEvents();
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
 
         const int failures = m_bleManager->queuedWriteFailureCount();
@@ -527,78 +525,47 @@ void FredorchF21sController::disconnect()
         && m_lastLoopOn.load(std::memory_order_acquire);
 
     // -----------------------------------------------------------------
-    // 1. Send the stop sequence WHILE the worker is still alive.
+    // 1. Ask the WORKER to execute the full stop sequence.
     //
-    // The worker's keep-alive pings (sent via sendRawFrameQueued every
-    // ~1s during loop+play) keep the BLE link active with 15-30 ms
-    // connection events. By sending our stop frames through the same
-    // sendRawFrameQueued path (FIFO queue in WinRtBleManager), they are
-    // serialized after any in-flight worker frames and delivered reliably.
+    // The worker is the sole consumer of m_notifyHistory (echo matching)
+    // and the sole sender of frames, so running the stop sequence inside
+    // it eliminates the former dual-consumer race where the UI thread's
+    // sendFrameQueuedWithEcho stole echoes from the worker's in-flight
+    // pipeline frames (and vice versa). The worker builds
+    // (play-off + loop-off + zero all 10 step slots + mode-off), dispatches
+    // it via unifiedSendAndConfirm() and drains m_unconfirmed until every
+    // frame is echo-confirmed, then bumps m_disconnectStopDone.
     //
-    // We use sendFrameQueuedWithEcho (WriteValueWithoutResponse +
-    // Modbus echo verification) instead of sendFrameBlockingWithEcho
-    // (WriteValueAsync + AsyncStatus). The latter is unreliable: WinRT
-    // reports AsyncStatus=1 (Canceled) even when the frame physically
-    // left the radio, because the Completed callback is bound to the COM
-    // apartment where the GattCharacteristic was created.
-    //
-    // Priority order: stop the motor FAST, then clean up.
+    // waitForTxGap() inside the pipeline already honors the 40 ms
+    // inter-frame gap from the worker's own last frame (m_lastTxMs), so
+    // the stop sequence is serialized after any in-flight worker frames.
     // -----------------------------------------------------------------
     if (m_bleManager && m_bleManager->isConnected())
     {
-        // 1a. Play OFF (REG_PLAY_RECORD = 0x0000) — stops motor immediately.
-        auto stopFrame = buildStopFrame();
-        const bool stopOk = sendFrameQueuedWithEcho(stopFrame, 5000);
-
-        bool loopOk = false;
-        bool zeroOk = false;
-        bool modeOk = false;
-
-        if (stopOk || (m_bleManager && m_bleManager->isConnected()))
+        const uint64_t doneBefore = m_disconnectStopDone.load(std::memory_order_acquire);
         {
-            // 1b. Loop OFF (REG_LOOP = 0x0000) — stops program repetition.
-            auto loopFrame = buildWriteSingleRegister(REG_LOOP, 0x0000);
-            loopOk = sendFrameQueuedWithEcho(loopFrame, 5000);
+            std::lock_guard l(m_slot.mtx);
+            m_slot.pendingDisconnectStop = true;
+            m_slot.generation++;
+        }
+        m_slot.cv.notify_one();
+
+        // Wait for the worker to finish the full stop sequence. Bounded:
+        // each unconfirmed frame dies at the 2000 ms global deadline inside
+        // unifiedSendAndConfirm (14 frames worst-case < 3 s); the 5 s cap
+        // below is a hard safety net against a stuck worker.
+        const auto stopDeadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
+        while (m_disconnectStopDone.load(std::memory_order_acquire) <= doneBefore
+               && std::chrono::steady_clock::now() < stopDeadline)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
 
-        if (loopOk || (m_bleManager && m_bleManager->isConnected()))
+        if (m_disconnectStopDone.load(std::memory_order_acquire) <= doneBefore)
         {
-            // 1c. Zero ALL 10 step slots (erase program memory).
-            std::vector<FredorchMoveSteps> emptySteps(10, FREDORCH_EMPTY_SLOT);
-            auto zeroFrames = buildBatchStepTableFrame(emptySteps, 0);
-            zeroOk = true;
-            for (const auto& zf : zeroFrames)
-            {
-                if (!sendFrameQueuedWithEcho(zf, 5000))
-                {
-                    zeroOk = false;
-                    break;
-                }
-            }
-        }
-
-        if (zeroOk || (m_bleManager && m_bleManager->isConnected()))
-        {
-            // 1d. Return control to the RF remote (Pattern mode, 0x0064=0).
-            auto modeFrame = buildWriteSingleRegister(REG_MODE_SELECT, 0x0000);
-            modeOk = sendFrameQueuedWithEcho(modeFrame, 5000);
-        }
-
-        if (loopPlay && !(stopOk && loopOk && zeroOk && modeOk))
-        {
-            m_linkLost.store(true, std::memory_order_release);
-            m_connected.store(false, std::memory_order_release);
-            qWarning().noquote() << "FredorchF21sController::disconnect: STOP NOT DELIVERED"
-                                 << "(loop+play was active; stopOk=" << (stopOk ? "yes" : "NO")
-                                 << " loopOk=" << (loopOk ? "yes" : "NO")
-                                 << " zeroOk=" << (zeroOk ? "yes" : "NO")
-                                 << " modeOk=" << (modeOk ? "yes" : "NO")
-                                 << ") — device may still be moving";
-        }
-        else
-        {
-            qDebug().noquote() << "FredorchF21sController::disconnect: stop sequence"
-                               << ((stopOk && loopOk && zeroOk && modeOk) ? "echo-confirmed" : "sent");
+            qWarning().noquote() << "FredorchF21sController::disconnect: worker stop"
+                                 << "sequence timed out (5000ms)";
         }
     }
     else
@@ -714,6 +681,7 @@ void FredorchF21sController::workerLoop()
         // Wait for any pending command or shutdown signal.
         m_slot.cv.wait_for(lock, unconfirmedWaitTimeout(), [this] {
             return m_shutdown.load(std::memory_order_acquire)
+                || m_slot.pendingDisconnectStop
                 || m_slot.pendingStop
                 || !m_slot.pendingCommands.empty()
                 || m_slot.pendingInit
@@ -745,6 +713,104 @@ void FredorchF21sController::workerLoop()
             lock.unlock();
             (void)unifiedSendAndConfirm({});
             lock.lock();
+        }
+
+        // -----------------------------------------------------------------
+        // Priority 0: DISCONNECT STOP (full stop sequence, executed by the
+        // worker so that it is the SOLE consumer of m_notifyHistory while
+        // the frames are in flight — no UI-thread dual consumer, no race).
+        //
+        // disconnect() (UI thread) sets this flag and waits on
+        // m_disconnectStopDone. The worker builds the complete stop
+        // sequence (play-off + loop-off + zero all 10 step slots + mode-off),
+        // dispatches it through the unified pipeline and drains m_unconfirmed
+        // until every frame is echo-confirmed (or the global per-frame
+        // deadline fires, in which case unifiedSendAndConfirm declares the
+        // failure critical). Only after that does it bump m_disconnectStopDone
+        // so the UI can safely join the worker and tear down the GATT link.
+        // -----------------------------------------------------------------
+        if (m_slot.pendingDisconnectStop)
+        {
+            m_slot.pendingDisconnectStop = false;
+            const uint64_t gen = m_slot.generation;
+
+            // Snapshot the loop state BEFORE the stop frames: if the device
+            // was actively looping+playing, the stop frames MUST reach it.
+            const bool loopPlay =
+                m_playing.load(std::memory_order_acquire)
+                && m_lastLoopOn.load(std::memory_order_acquire);
+
+            lock.unlock();
+
+            // Build the full stop sequence in priority order: stop the motor
+            // FAST, then clean up program memory and return to RF remote.
+            std::vector<std::vector<uint8_t>> stopFrames;
+            stopFrames.push_back(buildStopFrame());                        // 1. Play OFF
+            stopFrames.push_back(buildWriteSingleRegister(REG_LOOP, 0x0000)); // 2. Loop OFF
+            std::vector<FredorchMoveSteps> emptySteps(10, FREDORCH_EMPTY_SLOT);
+            for (auto& zf : buildBatchStepTableFrame(emptySteps, 0))       // 3. Zero slots
+                stopFrames.push_back(std::move(zf));
+            stopFrames.push_back(buildWriteSingleRegister(REG_MODE_SELECT, 0x0000)); // 4. Mode OFF
+
+            qDebug().noquote() << "Fredorch worker: disconnect stop sequence — dispatching"
+                               << stopFrames.size() << "frames (gen=" << gen << ")";
+
+            // Dispatch all frames through the unified pipeline (the same code
+            // path the worker uses for the funscript pipeline — single
+            // consumer, waitForTxGap(), echo matching, retransmit, late-echo
+            // re-check). waitForTxGap() inside honors the 40 ms inter-frame
+            // gap from the worker's own last frame (m_lastTxMs).
+            const bool dispatchOk = unifiedSendAndConfirm(std::move(stopFrames));
+
+            // Drain: keep running the unified pipeline with an empty frame
+            // list until every dispatched frame is echo-confirmed (m_unconfirmed
+            // empty) or a global per-frame deadline declares a critical
+            // failure. Bounded: each unconfirmed frame dies at the 2000 ms
+            // global deadline, so 14 frames worst-case < 3 s; the 5 s cap
+            // below is a hard safety net.
+            const auto drainDeadline =
+                std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
+            while (std::chrono::steady_clock::now() < drainDeadline)
+            {
+                bool confirmedAll = false;
+                {
+                    std::lock_guard l(m_playStateMtx);
+                    confirmedAll = m_unconfirmed.empty();
+                }
+                if (confirmedAll || m_batchRetryFailed.load(std::memory_order_acquire))
+                    break;
+                (void)unifiedSendAndConfirm({});
+            }
+
+            // The motor is now halted (or the link is lost) — clear the
+            // play/loop state so the next session starts from a known state.
+            m_playing.store(false);
+            m_lastLoopOn.store(false);
+
+            if (loopPlay && m_batchRetryFailed.load(std::memory_order_acquire))
+            {
+                // At least one stop frame did not reach the device while it
+                // was looping+playing — it cannot be considered stopped.
+                // Raise the link-lost flag so the caller can alarm the user.
+                m_linkLost.store(true, std::memory_order_release);
+                m_connected.store(false, std::memory_order_release);
+                qWarning().noquote() << "Fredorch worker: DISCONNECT STOP NOT DELIVERED"
+                                     << "(gen=" << gen << ", loop+play was active)"
+                                     << " — device may still be moving";
+            }
+            else
+            {
+                qDebug().noquote() << "Fredorch worker: disconnect stop sequence"
+                                   << (dispatchOk ? "echo-confirmed" : "sent")
+                                   << "(gen=" << gen << ")";
+            }
+
+            // Signal the UI thread: the full stop is done (confirmed or
+            // critical), it may now join us and tear down the link.
+            m_disconnectStopDone.fetch_add(1, std::memory_order_release);
+
+            lock.lock();
+            continue;
         }
 
         // -----------------------------------------------------------------
@@ -1711,8 +1777,7 @@ bool FredorchF21sController::readPlayState(uint16_t* stateOut, int timeoutMs)
                            + std::chrono::milliseconds(INTER_FRAME_GAP_MS);
     while (std::chrono::steady_clock::now() < settleEnd2)
     {
-        QCoreApplication::processEvents();
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
 
     // 3. Poll for a fresh, valid 7-byte response:
@@ -1721,8 +1786,9 @@ bool FredorchF21sController::readPlayState(uint16_t* stateOut, int timeoutMs)
                          + std::chrono::milliseconds(timeoutMs);
     while (std::chrono::steady_clock::now() < deadline)
     {
-        // Pump WinRT STA message loop so FFB2 ValueChanged callbacks fire.
-        QCoreApplication::processEvents();
+        // FFB2 ValueChanged callbacks are delivered on the BLE thread
+        // (continuous exec loop); no manual pumping needed here.
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
 
         if (m_notifySeq.load(std::memory_order_acquire) > seqBefore)
         {
@@ -1820,8 +1886,7 @@ bool FredorchF21sController::readRegister(uint16_t regAddr,
                           + std::chrono::milliseconds(INTER_FRAME_GAP_MS);
     while (std::chrono::steady_clock::now() < settleEnd)
     {
-        QCoreApplication::processEvents();
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
 
     // 3. Poll for a fresh, valid 7-byte response:
@@ -1830,8 +1895,9 @@ bool FredorchF21sController::readRegister(uint16_t regAddr,
                          + std::chrono::milliseconds(timeoutMs);
     while (std::chrono::steady_clock::now() < deadline)
     {
-        // Pump WinRT STA message loop so FFB2 ValueChanged callbacks fire.
-        QCoreApplication::processEvents();
+        // FFB2 ValueChanged callbacks are delivered on the BLE thread
+        // (continuous exec loop); no manual pumping needed here.
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
 
         if (m_notifySeq.load(std::memory_order_acquire) > seqBefore)
         {
@@ -1968,6 +2034,61 @@ bool FredorchF21sController::waitForBleNotifications(int timeoutMs)
 }
 
 // ---------------------------------------------------------------------------
+// waitForPendingEchoes — blocking wait until all dispatched write frames
+// have received their echo (m_unconfirmed becomes empty).
+//
+// The worker thread processes echoes on every wake (Phase A of
+// unifiedSendAndConfirm with an empty frame list). This function
+// polls from the CALLING thread (UI / funscript) with a 5 ms tick,
+// so it does NOT block the worker.
+//
+// Returns:
+//   true  — all frames confirmed (m_unconfirmed empty)
+//   false — timeout, OR a critical failure occurred (m_batchRetryFailed),
+//           OR the worker is shutting down (m_shutdown).
+// ---------------------------------------------------------------------------
+bool FredorchF21sController::waitForPendingEchoes(int timeoutMs)
+{
+    const auto deadline = std::chrono::steady_clock::now()
+        + std::chrono::milliseconds(timeoutMs);
+
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        if (m_batchRetryFailed.load(std::memory_order_acquire))
+        {
+            qWarning().noquote() << "[ECHO WAIT] waitForPendingEchoes: critical failure detected";
+            return false;
+        }
+        if (m_shutdown.load(std::memory_order_acquire))
+        {
+            qWarning().noquote() << "[ECHO WAIT] waitForPendingEchoes: worker shutting down";
+            return false;
+        }
+
+        {
+            std::lock_guard l(m_playStateMtx);
+            if (m_unconfirmed.empty())
+            {
+                qDebug().noquote() << "[ECHO WAIT] all pending echoes confirmed";
+                return true;
+            }
+        }
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+
+    // Final check after loop exit (deadline reached)
+    {
+        std::lock_guard l(m_playStateMtx);
+        if (m_unconfirmed.empty())
+            return true;
+    }
+    qWarning().noquote() << "[ECHO WAIT] waitForPendingEchoes: TIMEOUT ("
+                         << timeoutMs << "ms)";
+    return false;
+}
+
+// ---------------------------------------------------------------------------
 // readRegisters — generic blocking Modbus fn 0x03 read of `count`
 // consecutive holding registers starting at `regAddr`.
 //
@@ -2023,8 +2144,7 @@ bool FredorchF21sController::readRegisters(uint16_t regAddr,
                           + std::chrono::milliseconds(INTER_FRAME_GAP_MS);
     while (std::chrono::steady_clock::now() < settleEnd)
     {
-        QCoreApplication::processEvents();
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
 
     // 3. Poll for a fresh, valid response:
@@ -2034,7 +2154,7 @@ bool FredorchF21sController::readRegisters(uint16_t regAddr,
                           + std::chrono::milliseconds(timeoutMs);
     while (std::chrono::steady_clock::now() < deadline)
     {
-        QCoreApplication::processEvents();
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
 
         if (m_notifySeq.load(std::memory_order_acquire) > seqBefore)
         {
@@ -2167,7 +2287,6 @@ void FredorchF21sController::diagnoseStepIndexRegisters()
     {
         if (i > 0)
         {
-            QCoreApplication::processEvents();
             std::this_thread::sleep_for(std::chrono::milliseconds(kInterReadGapMs));
         }
         uint16_t val = 0xFFFF;
@@ -2413,7 +2532,7 @@ bool FredorchF21sController::sendFrameBlockingWithEcho(const std::vector<uint8_t
                              + std::chrono::milliseconds(200);
         while (std::chrono::steady_clock::now() < deadline)
         {
-            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
 
             if (m_notifySeq.load(std::memory_order_acquire) > seqBefore)
             {
@@ -2541,7 +2660,7 @@ bool FredorchF21sController::sendFrameQueuedWithEcho(const std::vector<uint8_t>&
         bool echoFound = false;
         while (std::chrono::steady_clock::now() < echoDeadline)
         {
-            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
 
             if (m_notifySeq.load(std::memory_order_acquire) > seqBefore)
             {
@@ -2771,6 +2890,30 @@ bool FredorchF21sController::unifiedSendAndConfirm(std::vector<std::vector<uint8
             retransmitQueue.pop_front();
 
             waitForTxGap();
+
+            // Late-echo re-check: the echo may have arrived on the BLE thread
+            // DURING waitForTxGap (up to 40 ms after Phase A decided it was
+            // lost). Re-scan before writing — a false retransmit costs ~140 ms
+            // (gap + echo window), this check costs < 0.2 ms.
+            {
+                std::lock_guard l(m_playStateMtx);
+                if (consumeEcho(uf.expectedEcho))
+                {
+                    qDebug().noquote()
+                        << "[ECHO] Fredorch: confirmed @" << regHex(uf.regAddress)
+                        << "(late, post-gap — retransmit skipped"
+                        << ", +" << (nowMs() - uf.sentAtMs) << "ms)";
+                    if (uf.regAddress != 0)
+                        m_slotAckLedger.erase(uf.regAddress);
+                    // Frame confirmed: drop the retransmit, continue the loop
+                    // (other retransmits / new frames may still be pending).
+                    continue;
+                }
+                // Purge any stale history entry for this register so it cannot
+                // falsely confirm the fresh retransmit below.
+                purgeEchoesForReg(uf.regAddress);
+            }
+
             if (!m_bleManager->sendRawFrameQueued(uf.frame))
             {
                 qWarning().noquote()
@@ -2795,13 +2938,27 @@ bool FredorchF21sController::unifiedSendAndConfirm(std::vector<std::vector<uint8
             uint16_t regAddress = 0;
             std::vector<uint8_t> expectedEcho = computeEcho(frame, regAddress);
 
-            // Cross-batch invariant: reject a NEW write to a register that a
-            // previous (unconfirmed) batch is still waiting on.
-            // Loop register (0x006A) is fire-and-forget: repeated writes are
-            // intentional (2x for reliability) and must NOT trigger critical.
+            // Cross-batch invariant: a NEW write to a register that a
+            // previous (unconfirmed) batch is still waiting on is a conflict.
+            // Exception 1 — loop register (0x006A) is fire-and-forget:
+            // repeated writes are intentional (2x for reliability) and must
+            // NOT trigger critical.
+            // Exception 2 — identical write (same register + same value,
+            // i.e. identical expected echo) is already in flight: the pending
+            // frame puts the device into exactly this state, so merging it
+            // saves a TX slot. The pending frame keeps full ownership of the
+            // retry budget for this register. No TX has happened yet in this
+            // pass, so a plain skip is safe.
             if (!expectedEcho.empty() && m_slotAckLedger.count(regAddress)
                 && regAddress != REG_LOOP)
             {
+                if (m_slotAckLedger.at(regAddress) == expectedEcho)
+                {
+                    qDebug().noquote()
+                        << "[PIPELINE] Fredorch: duplicate write to @" << regHex(regAddress)
+                        << "(same value already unconfirmed) — merged, skipped";
+                    continue;
+                }
                 qWarning().noquote()
                     << "[PIPELINE] Fredorch: non-retry write to unconfirmed register"
                     << regHex(regAddress) << "(cross-batch, critical)";

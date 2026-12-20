@@ -6,8 +6,8 @@
    <rect>
     <x>0</x>
     <y>0</y>
-    <width>1060</width>
-    <height>580</height>
+    <width>1061</width>
+    <height>594</height>
    </rect>
   </property>
   <property name="windowTitle">
@@ -17,10 +17,10 @@
    <widget class="QGroupBox" name="groupBox_3">
     <property name="geometry">
      <rect>
-      <x>10</x>
-      <y>310</y>
+      <x>0</x>
+      <y>380</y>
       <width>221</width>
-      <height>131</height>
+      <height>161</height>
      </rect>
     </property>
     <property name="title">
@@ -40,7 +40,7 @@
      <property name="geometry">
       <rect>
        <x>10</x>
-       <y>80</y>
+       <y>110</y>
        <width>201</width>
        <height>41</height>
       </rect>
@@ -49,40 +49,62 @@
       <string>Check Funscript</string>
      </property>
     </widget>
-    <widget class="QLabel" name="label_7">
+    <widget class="QWidget" name="horizontalLayoutWidget">
      <property name="geometry">
       <rect>
-       <x>40</x>
-       <y>20</y>
-       <width>151</width>
-       <height>21</height>
+       <x>10</x>
+       <y>80</y>
+       <width>201</width>
+       <height>31</height>
       </rect>
      </property>
-     <property name="text">
-      <string>Funscript or video file path:</string>
-     </property>
+     <layout class="QHBoxLayout" name="horizontalLayout">
+      <item>
+       <widget class="QLabel" name="label_15">
+        <property name="text">
+         <string>Target device:</string>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QComboBox" name="TargetDevices"/>
+      </item>
+     </layout>
     </widget>
-    <widget class="QToolButton" name="openFunscript">
+    <widget class="QWidget" name="horizontalLayoutWidget_2">
      <property name="geometry">
       <rect>
        <x>10</x>
        <y>20</y>
-       <width>22</width>
-       <height>23</height>
+       <width>201</width>
+       <height>31</height>
       </rect>
      </property>
-     <property name="text">
-      <string/>
-     </property>
+     <layout class="QHBoxLayout" name="horizontalLayout_2">
+      <item>
+       <widget class="QToolButton" name="openFunscript">
+        <property name="text">
+         <string/>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QLabel" name="label_7">
+        <property name="text">
+         <string>Funscript or video file path:</string>
+        </property>
+       </widget>
+      </item>
+     </layout>
     </widget>
    </widget>
    <widget class="QGroupBox" name="groupBox_4">
     <property name="geometry">
      <rect>
-      <x>230</x>
+      <x>220</x>
       <y>310</y>
       <width>251</width>
-      <height>211</height>
+      <height>231</height>
      </rect>
     </property>
     <property name="title">
@@ -171,32 +193,6 @@
      <string>Start</string>
     </property>
    </widget>
-   <widget class="QGroupBox" name="groupBox_6">
-    <property name="geometry">
-     <rect>
-      <x>10</x>
-      <y>440</y>
-      <width>221</width>
-      <height>81</height>
-     </rect>
-    </property>
-    <property name="title">
-     <string>Get Webcam End-to-End Latency</string>
-    </property>
-    <widget class="QPushButton" name="getWebcamLatency">
-     <property name="geometry">
-      <rect>
-       <x>10</x>
-       <y>20</y>
-       <width>201</width>
-       <height>41</height>
-      </rect>
-     </property>
-     <property name="text">
-      <string>Get Webcam End-to-End Latency</string>
-     </property>
-    </widget>
-   </widget>
    <widget class="QGroupBox" name="groupBox_7">
     <property name="geometry">
      <rect>
@@ -246,7 +242,7 @@
        </rect>
       </property>
       <property name="title">
-       <string>Testing</string>
+       <string>Testing Hismith</string>
       </property>
       <widget class="QPushButton" name="testCameraButton">
        <property name="geometry">
@@ -317,7 +313,7 @@
      <widget class="QGroupBox" name="groupBox_5">
       <property name="geometry">
        <rect>
-        <x>220</x>
+        <x>210</x>
         <y>0</y>
         <width>261</width>
         <height>141</height>
@@ -404,14 +400,14 @@
      <widget class="QGroupBox" name="groupBox_2">
       <property name="geometry">
        <rect>
-        <x>220</x>
+        <x>210</x>
         <y>140</y>
         <width>261</width>
         <height>131</height>
        </rect>
       </property>
       <property name="title">
-       <string>Settings</string>
+       <string>Hismith Settings</string>
       </property>
       <widget class="QWidget" name="layoutWidget">
        <property name="geometry">
@@ -462,10 +458,10 @@
      <widget class="QGroupBox" name="groupBox_9">
       <property name="geometry">
        <rect>
-        <x>0</x>
+        <x>490</x>
         <y>0</y>
-        <width>261</width>
-        <height>171</height>
+        <width>231</width>
+        <height>181</height>
        </rect>
       </property>
       <property name="title">
@@ -474,9 +470,9 @@
       <widget class="QLineEdit" name="endFredorchSpeed">
        <property name="geometry">
         <rect>
-         <x>100</x>
+         <x>90</x>
          <y>100</y>
-         <width>151</width>
+         <width>111</width>
          <height>24</height>
         </rect>
        </property>
@@ -487,9 +483,9 @@
       <widget class="QLineEdit" name="maxFredorchPos">
        <property name="geometry">
         <rect>
-         <x>100</x>
+         <x>90</x>
          <y>130</y>
-         <width>151</width>
+         <width>111</width>
          <height>24</height>
         </rect>
        </property>
@@ -500,7 +496,7 @@
       <widget class="QLabel" name="label_13">
        <property name="geometry">
         <rect>
-         <x>20</x>
+         <x>10</x>
          <y>100</y>
          <width>71</width>
          <height>21</height>
@@ -516,7 +512,7 @@
       <widget class="QLabel" name="label_14">
        <property name="geometry">
         <rect>
-         <x>20</x>
+         <x>10</x>
          <y>70</y>
          <width>71</width>
          <height>21</height>
@@ -532,9 +528,9 @@
       <widget class="QLineEdit" name="startFredorchSpeed">
        <property name="geometry">
         <rect>
-         <x>100</x>
+         <x>90</x>
          <y>70</y>
-         <width>151</width>
+         <width>111</width>
          <height>24</height>
         </rect>
        </property>
@@ -547,7 +543,7 @@
         <rect>
          <x>10</x>
          <y>20</y>
-         <width>241</width>
+         <width>191</width>
          <height>41</height>
         </rect>
        </property>
@@ -558,7 +554,7 @@
       <widget class="QLabel" name="label_12">
        <property name="geometry">
         <rect>
-         <x>20</x>
+         <x>10</x>
          <y>130</y>
          <width>71</width>
          <height>21</height>
@@ -572,106 +568,249 @@
        </property>
       </widget>
      </widget>
-     <widget class="QPushButton" name="testDisconnectFromFredorch">
+     <widget class="QGroupBox" name="groupBox_10">
       <property name="geometry">
        <rect>
-        <x>270</x>
-        <y>110</y>
+        <x>10</x>
+        <y>0</y>
         <width>201</width>
-        <height>41</height>
+        <height>271</height>
        </rect>
       </property>
-      <property name="text">
-       <string>Test Disconnect From Fredorch</string>
+      <property name="title">
+       <string>Testing Fredorch F21S</string>
       </property>
+      <widget class="QPushButton" name="testCameraWithFredorchF21S">
+       <property name="geometry">
+        <rect>
+         <x>10</x>
+         <y>20</y>
+         <width>181</width>
+         <height>41</height>
+        </rect>
+       </property>
+       <property name="text">
+        <string>Test Webcam</string>
+       </property>
+      </widget>
+      <widget class="QPushButton" name="testButtonFredorchF21S">
+       <property name="geometry">
+        <rect>
+         <x>10</x>
+         <y>70</y>
+         <width>181</width>
+         <height>41</height>
+        </rect>
+       </property>
+       <property name="text">
+        <string>Test Webcam+Fredorch F21S</string>
+       </property>
+      </widget>
+      <widget class="QPushButton" name="testConnectToFredorch">
+       <property name="geometry">
+        <rect>
+         <x>10</x>
+         <y>120</y>
+         <width>181</width>
+         <height>31</height>
+        </rect>
+       </property>
+       <property name="text">
+        <string>Test Connect To Fredorch F21S</string>
+       </property>
+      </widget>
+      <widget class="QPushButton" name="testDisconnectFromFredorch">
+       <property name="geometry">
+        <rect>
+         <x>10</x>
+         <y>210</y>
+         <width>181</width>
+         <height>31</height>
+        </rect>
+       </property>
+       <property name="text">
+        <string>Test Disconnect From Fredorch</string>
+       </property>
+      </widget>
+      <widget class="QPushButton" name="testFredorchMoveToBackward">
+       <property name="geometry">
+        <rect>
+         <x>10</x>
+         <y>180</y>
+         <width>181</width>
+         <height>31</height>
+        </rect>
+       </property>
+       <property name="text">
+        <string>Test Fredorch Move To Backward</string>
+       </property>
+      </widget>
+      <widget class="QPushButton" name="testFredorchMoveToForward">
+       <property name="geometry">
+        <rect>
+         <x>10</x>
+         <y>150</y>
+         <width>181</width>
+         <height>31</height>
+        </rect>
+       </property>
+       <property name="text">
+        <string>Test Fredorch Move To Forward</string>
+       </property>
+      </widget>
      </widget>
-     <widget class="QPushButton" name="testFredorchStartProgramMode">
+     <widget class="QGroupBox" name="groupBox_11">
       <property name="geometry">
        <rect>
-        <x>480</x>
-        <y>10</y>
-        <width>201</width>
-        <height>41</height>
+        <x>210</x>
+        <y>0</y>
+        <width>281</width>
+        <height>271</height>
        </rect>
       </property>
-      <property name="text">
-       <string>Test Fredorch Start Program Mode</string>
+      <property name="title">
+       <string>Fredorch F21S Settings</string>
       </property>
-     </widget>
-     <widget class="QPushButton" name="testConnectToFredorch">
-      <property name="geometry">
-       <rect>
-        <x>270</x>
-        <y>10</y>
-        <width>201</width>
-        <height>41</height>
-       </rect>
-      </property>
-      <property name="text">
-       <string>Test Connect To Fredorch</string>
-      </property>
-     </widget>
-     <widget class="QPushButton" name="testFredorchMoveToBackward">
-      <property name="geometry">
-       <rect>
-        <x>480</x>
-        <y>110</y>
-        <width>201</width>
-        <height>41</height>
-       </rect>
-      </property>
-      <property name="text">
-       <string>Test Fredorch Move To Backward</string>
-      </property>
-     </widget>
-     <widget class="QPushButton" name="testFredorchStop">
-      <property name="geometry">
-       <rect>
-        <x>270</x>
-        <y>60</y>
-        <width>201</width>
-        <height>41</height>
-       </rect>
-      </property>
-      <property name="text">
-       <string>Test Fredorch Stop</string>
-      </property>
-     </widget>
-     <widget class="QPushButton" name="testFredorchMoveToForward">
-      <property name="geometry">
-       <rect>
-        <x>480</x>
-        <y>60</y>
-        <width>201</width>
-        <height>41</height>
-       </rect>
-      </property>
-      <property name="text">
-       <string>Test Fredorch Move To Forward</string>
-      </property>
-     </widget>
-     <widget class="QPushButton" name="testButtonFredorchF21S">
-      <property name="geometry">
-       <rect>
-        <x>280</x>
-        <y>160</y>
-        <width>181</width>
-        <height>41</height>
-       </rect>
-      </property>
-      <property name="text">
-       <string>Test Webcam+Fredorch F21S</string>
-      </property>
+      <widget class="QLabel" name="label_16">
+       <property name="geometry">
+        <rect>
+         <x>10</x>
+         <y>20</y>
+         <width>251</width>
+         <height>16</height>
+        </rect>
+       </property>
+       <property name="text">
+        <string>Max Device Pos [10-150, on Pro 10-200]</string>
+       </property>
+      </widget>
+      <widget class="QLineEdit" name="maxDevicePos">
+       <property name="geometry">
+        <rect>
+         <x>10</x>
+         <y>40</y>
+         <width>261</width>
+         <height>21</height>
+        </rect>
+       </property>
+       <property name="text">
+        <string/>
+       </property>
+      </widget>
+      <widget class="QLineEdit" name="maxSegments">
+       <property name="geometry">
+        <rect>
+         <x>10</x>
+         <y>80</y>
+         <width>261</width>
+         <height>21</height>
+        </rect>
+       </property>
+       <property name="text">
+        <string/>
+       </property>
+      </widget>
+      <widget class="QLabel" name="label_17">
+       <property name="geometry">
+        <rect>
+         <x>10</x>
+         <y>60</y>
+         <width>251</width>
+         <height>16</height>
+        </rect>
+       </property>
+       <property name="text">
+        <string>Max Segments Per Stroke [1-10]</string>
+       </property>
+      </widget>
+      <widget class="QLabel" name="label_18">
+       <property name="geometry">
+        <rect>
+         <x>10</x>
+         <y>100</y>
+         <width>251</width>
+         <height>16</height>
+        </rect>
+       </property>
+       <property name="text">
+        <string>Max Segments Between Plateaus [1-4]</string>
+       </property>
+      </widget>
+      <widget class="QLineEdit" name="maxSegmentsBetweenPlateaus">
+       <property name="geometry">
+        <rect>
+         <x>10</x>
+         <y>120</y>
+         <width>261</width>
+         <height>21</height>
+        </rect>
+       </property>
+       <property name="text">
+        <string/>
+       </property>
+      </widget>
+      <widget class="QLineEdit" name="minSegmentDurationForwardMs">
+       <property name="geometry">
+        <rect>
+         <x>10</x>
+         <y>180</y>
+         <width>261</width>
+         <height>21</height>
+        </rect>
+       </property>
+       <property name="text">
+        <string/>
+       </property>
+      </widget>
+      <widget class="QLabel" name="label_19">
+       <property name="geometry">
+        <rect>
+         <x>10</x>
+         <y>160</y>
+         <width>271</width>
+         <height>16</height>
+        </rect>
+       </property>
+       <property name="text">
+        <string>Min Segment Duration In Forward Direction (ms)</string>
+       </property>
+      </widget>
+      <widget class="QLabel" name="label_20">
+       <property name="geometry">
+        <rect>
+         <x>10</x>
+         <y>200</y>
+         <width>271</width>
+         <height>16</height>
+        </rect>
+       </property>
+       <property name="text">
+        <string>Min Segment Duration In Backward Direction (ms)</string>
+       </property>
+      </widget>
+      <widget class="QLineEdit" name="minSegmentDurationBackwardMs">
+       <property name="geometry">
+        <rect>
+         <x>10</x>
+         <y>220</y>
+         <width>261</width>
+         <height>21</height>
+        </rect>
+       </property>
+       <property name="text">
+        <string/>
+       </property>
+      </widget>
      </widget>
     </widget>
    </widget>
    <widget class="QGroupBox" name="groupBox_8">
     <property name="geometry">
      <rect>
-      <x>480</x>
+      <x>470</x>
       <y>310</y>
       <width>251</width>
-      <height>211</height>
+      <height>231</height>
      </rect>
     </property>
     <property name="title">
@@ -683,7 +822,7 @@
        <x>10</x>
        <y>20</y>
        <width>231</width>
-       <height>182</height>
+       <height>201</height>
       </rect>
      </property>
      <layout class="QVBoxLayout" name="verticalLayout_4">
@@ -727,13 +866,39 @@
      </layout>
     </widget>
    </widget>
+   <widget class="QGroupBox" name="groupBox_6">
+    <property name="geometry">
+     <rect>
+      <x>0</x>
+      <y>310</y>
+      <width>221</width>
+      <height>71</height>
+     </rect>
+    </property>
+    <property name="title">
+     <string>Get Webcam End-to-End Latency</string>
+    </property>
+    <widget class="QPushButton" name="getWebcamLatency">
+     <property name="geometry">
+      <rect>
+       <x>10</x>
+       <y>20</y>
+       <width>201</width>
+       <height>41</height>
+      </rect>
+     </property>
+     <property name="text">
+      <string>Get Webcam End-to-End Latency</string>
+     </property>
+    </widget>
+   </widget>
   </widget>
   <widget class="QMenuBar" name="menubar">
    <property name="geometry">
     <rect>
      <x>0</x>
      <y>0</y>
-     <width>1060</width>
+     <width>1061</width>
      <height>33</height>
     </rect>
    </property>

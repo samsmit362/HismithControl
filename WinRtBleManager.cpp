@@ -273,6 +273,23 @@ struct WinRtBleManager::Impl
     // header). Guarded by m_mtx. Invoked from the FFB2 ValueChanged handler
     // for every notification payload (in addition to the log line).
     RawNotifyCallback rawNotifyCallback;
+
+    // Dedicated BLE thread — all WinRT GATT objects are created on this
+    // thread (STA), so ValueChanged callbacks are continuously delivered
+    // while exec() runs. Never nullptr after construction.
+    QThread* bleThread = nullptr;
+};
+
+// ---------------------------------------------------------------------------
+// QThread::exec() is protected, so it cannot be referenced from connect()
+// directly; this subclass enters the event loop via run() instead.
+// ---------------------------------------------------------------------------
+class BleThread : public QThread
+{
+public:
+    // QThread constructors are protected; expose a public one.
+    explicit BleThread(QObject* parent = nullptr) : QThread(parent) {}
+    void run() override { exec(); }
 };
 
 // ---------------------------------------------------------------------------
@@ -281,16 +298,13 @@ struct WinRtBleManager::Impl
 WinRtBleManager::WinRtBleManager(QObject* parent)
     : QObject(parent), pimpl(std::make_unique<Impl>())
 {
-    // NOTE: We intentionally do NOT call winrt::init_apartment() here.
-    // Qt6 initializes COM as STA on the main UI thread (clipboard, OLE,
-    // drag-and-drop). Calling init_apartment(MTA) on an STA thread causes
-    // a hresult_error crash. Instead, C++/WinRT's coroutine machinery
-    // automatically resumes `co_await` continuations on the Windows thread
-    // pool (MTA threads), so GATT reads/writes never block the UI thread
-    // even though the caller (our sync-wait via std::promise) sits on the
-    // STA thread.
-    // See: https://forum.qt.io/topic/136235/using-winrt-cpp-with-qt-6-x-x
-    // https://learn.microsoft.com/en-us/windows/apps/develop/cpp-winrt/concurrency-2
+    // Create a dedicated QThread that will serve as the apartment (STA)
+    // context for all WinRT GATT operations. The thread runs exec() so
+    // that ValueChanged event callbacks are delivered continuously without
+    // requiring manual processEvents() calls from arbitrary threads.
+    pimpl->bleThread = new BleThread(nullptr);
+    this->moveToThread(pimpl->bleThread);
+    pimpl->bleThread->start();
 }
 
 WinRtBleManager::~WinRtBleManager()
@@ -298,9 +312,16 @@ WinRtBleManager::~WinRtBleManager()
     // Force-close any open GATT link before the Impl is destroyed so that
     // in-flight writes don't dereference a torn-down lambda capture.
     disconnectDevice();
-    // Note: WinRT is still initialized for the entire process (Qt app). We
-    // do NOT call uninit_apartment here because the process lifetime may
-    // outlive this manager instance and the WinRT runtime is per-process.
+
+    // Stop the dedicated BLE thread. quit() is thread-safe (posts a QEvent).
+    // Guard against self-wait if the destructor happens to run on bleThread.
+    if (QThread::currentThread() != pimpl->bleThread)
+    {
+        pimpl->bleThread->quit();
+        pimpl->bleThread->wait(3000);
+    }
+    delete pimpl->bleThread;
+    pimpl->bleThread = nullptr;
 }
 
 // ---------------------------------------------------------------------------
@@ -308,6 +329,20 @@ WinRtBleManager::~WinRtBleManager()
 // ---------------------------------------------------------------------------
 std::vector<BleDeviceInfo>
 WinRtBleManager::findHismithDevices(int timeout_ms, const QString& matchName)
+{
+    if (QThread::currentThread() == pimpl->bleThread)
+        return doFindHismithDevices(timeout_ms, matchName);
+    if (!pimpl->bleThread->isRunning())
+        return {};
+    std::vector<BleDeviceInfo> result;
+    QMetaObject::invokeMethod(this, [this, &result, timeout_ms, &matchName]() {
+        result = doFindHismithDevices(timeout_ms, matchName);
+    }, Qt::BlockingQueuedConnection);
+    return result;
+}
+
+std::vector<BleDeviceInfo>
+WinRtBleManager::doFindHismithDevices(int timeout_ms, const QString& matchName)
 {
     if (timeout_ms <= 0)
     {
@@ -710,7 +745,23 @@ connectHandshakeImpl(
 // ---------------------------------------------------------------------------
 // Phase 2: connectToDevice (synchronous)
 // ---------------------------------------------------------------------------
+// Marshaled wrapper — dispatches to doConnectToDevice on the BLE thread.
+// ---------------------------------------------------------------------------
 bool WinRtBleManager::connectToDevice(uint64_t address, int timeout_ms)
+{
+    if (QThread::currentThread() == pimpl->bleThread)
+        return doConnectToDevice(address, timeout_ms);
+    if (!pimpl->bleThread->isRunning())
+        return false;
+    bool result = false;
+    QMetaObject::invokeMethod(this, [this, &result, address, timeout_ms]() {
+        result = doConnectToDevice(address, timeout_ms);
+    }, Qt::BlockingQueuedConnection);
+    return result;
+}
+
+// ---------------------------------------------------------------------------
+bool WinRtBleManager::doConnectToDevice(uint64_t address, int timeout_ms)
 {
     if (!address)
     {
@@ -1311,7 +1362,23 @@ connectFredorchHandshakeImpl(
 // ---------------------------------------------------------------------------
 // Phase 2b: connectToFredorch (synchronous)
 // ---------------------------------------------------------------------------
+// Marshaled wrapper — dispatches to doConnectFredorch on the BLE thread.
+// ---------------------------------------------------------------------------
 bool WinRtBleManager::connectToFredorch(uint64_t address, int timeout_ms)
+{
+    if (QThread::currentThread() == pimpl->bleThread)
+        return doConnectFredorch(address, timeout_ms);
+    if (!pimpl->bleThread->isRunning())
+        return false;
+    bool result = false;
+    QMetaObject::invokeMethod(this, [this, &result, address, timeout_ms]() {
+        result = doConnectFredorch(address, timeout_ms);
+    }, Qt::BlockingQueuedConnection);
+    return result;
+}
+
+// ---------------------------------------------------------------------------
+bool WinRtBleManager::doConnectFredorch(uint64_t address, int timeout_ms)
 {
     if (!address)
     {
@@ -1414,7 +1481,23 @@ bool WinRtBleManager::connectToFredorch(uint64_t address, int timeout_ms)
 // ---------------------------------------------------------------------------
 // Phase 3: sendSpeedCommand (low-latency fire-and-forget, LATEST-WINS)
 // ---------------------------------------------------------------------------
+// Marshaled wrapper — dispatches to doSendSpeedCommand on the BLE thread.
+// ---------------------------------------------------------------------------
 bool WinRtBleManager::sendSpeedCommand(uint8_t speed)
+{
+    if (QThread::currentThread() == pimpl->bleThread)
+        return doSendSpeedCommand(speed);
+    if (!pimpl->bleThread->isRunning())
+        return false;
+    bool result = false;
+    QMetaObject::invokeMethod(this, [this, &result, speed]() {
+        result = doSendSpeedCommand(speed);
+    }, Qt::BlockingQueuedConnection);
+    return result;
+}
+
+// ---------------------------------------------------------------------------
+bool WinRtBleManager::doSendSpeedCommand(uint8_t speed)
 {
     if (!m_connected.load(std::memory_order_acquire))
     {
@@ -1659,7 +1742,23 @@ bool WinRtBleManager::dispatchRawFrame(const std::vector<uint8_t>& payload,
 // sendRawFrame — public fire-and-forget raw-frame write (LATEST-WINS).
 //   Used by FredorchF21sController to emit Modbus RTU frames over BLE.
 // ---------------------------------------------------------------------------
+// Marshaled wrapper — dispatches to doSendRawFrame on the BLE thread.
+// ---------------------------------------------------------------------------
 bool WinRtBleManager::sendRawFrame(const std::vector<uint8_t>& frame)
+{
+    if (QThread::currentThread() == pimpl->bleThread)
+        return doSendRawFrame(frame);
+    if (!pimpl->bleThread->isRunning())
+        return false;
+    bool result = false;
+    QMetaObject::invokeMethod(this, [this, &result, &frame]() {
+        result = doSendRawFrame(frame);
+    }, Qt::BlockingQueuedConnection);
+    return result;
+}
+
+// ---------------------------------------------------------------------------
+bool WinRtBleManager::doSendRawFrame(const std::vector<uint8_t>& frame)
 {
     if (!m_connected.load(std::memory_order_acquire))
     {
@@ -1862,7 +1961,23 @@ bool WinRtBleManager::startNextQueuedWriteLocked()
 //   driver-completion pacing and avoids the overlapping-writes "Canceled"
 //   quirk. Fire-and-forget: returns true when the frame is accepted.
 // ---------------------------------------------------------------------------
+// Marshaled wrapper — dispatches to doSendRawFrameQueued on the BLE thread.
+// ---------------------------------------------------------------------------
 bool WinRtBleManager::sendRawFrameQueued(const std::vector<uint8_t>& frame)
+{
+    if (QThread::currentThread() == pimpl->bleThread)
+        return doSendRawFrameQueued(frame);
+    if (!pimpl->bleThread->isRunning())
+        return false;
+    bool result = false;
+    QMetaObject::invokeMethod(this, [this, &result, &frame]() {
+        result = doSendRawFrameQueued(frame);
+    }, Qt::BlockingQueuedConnection);
+    return result;
+}
+
+// ---------------------------------------------------------------------------
+bool WinRtBleManager::doSendRawFrameQueued(const std::vector<uint8_t>& frame)
 {
     if (!m_connected.load(std::memory_order_acquire))
     {
@@ -2047,9 +2162,27 @@ bool WinRtBleManager::dispatchRawFrameAndWait(const std::vector<uint8_t>& payloa
 // ---------------------------------------------------------------------------
 // sendRawFrameAndWait — public blocking raw-frame write.
 // ---------------------------------------------------------------------------
+// Marshaled wrapper — dispatches to doSendRawFrameAndWait on the BLE thread.
+// ---------------------------------------------------------------------------
 bool WinRtBleManager::sendRawFrameAndWait(const std::vector<uint8_t>& frame,
                                           int timeout_ms,
                                           int* status_out)
+{
+    if (QThread::currentThread() == pimpl->bleThread)
+        return doSendRawFrameAndWait(frame, timeout_ms, status_out);
+    if (!pimpl->bleThread->isRunning())
+        return false;
+    bool result = false;
+    QMetaObject::invokeMethod(this, [this, &result, &frame, timeout_ms, status_out]() {
+        result = doSendRawFrameAndWait(frame, timeout_ms, status_out);
+    }, Qt::BlockingQueuedConnection);
+    return result;
+}
+
+// ---------------------------------------------------------------------------
+bool WinRtBleManager::doSendRawFrameAndWait(const std::vector<uint8_t>& frame,
+                                            int timeout_ms,
+                                            int* status_out)
 {
     if (!m_connected.load(std::memory_order_acquire))
     {
@@ -2060,11 +2193,29 @@ bool WinRtBleManager::sendRawFrameAndWait(const std::vector<uint8_t>& frame,
 }
 
 // ---------------------------------------------------------------------------
-// sendSpeedCommandAndWait — blocking variant (pumps events until GATT result)
+// Marshaled wrapper — dispatches to doSendSpeedCommandAndWait on the BLE thread.
 // ---------------------------------------------------------------------------
 bool WinRtBleManager::sendSpeedCommandAndWait(uint8_t speed,
                                                int timeout_ms,
                                                int* status_out)
+{
+    if (QThread::currentThread() == pimpl->bleThread)
+        return doSendSpeedCommandAndWait(speed, timeout_ms, status_out);
+    if (!pimpl->bleThread->isRunning())
+        return false;
+    bool result = false;
+    QMetaObject::invokeMethod(this, [this, &result, speed, timeout_ms, status_out]() {
+        result = doSendSpeedCommandAndWait(speed, timeout_ms, status_out);
+    }, Qt::BlockingQueuedConnection);
+    return result;
+}
+
+// ---------------------------------------------------------------------------
+// doSendSpeedCommandAndWait — blocking variant (pumps events until GATT result)
+// ---------------------------------------------------------------------------
+bool WinRtBleManager::doSendSpeedCommandAndWait(uint8_t speed,
+                                                int timeout_ms,
+                                                int* status_out)
 {
     if (status_out) *status_out = -1;
     if (!m_connected.load(std::memory_order_acquire))
@@ -2218,7 +2369,24 @@ bool WinRtBleManager::sendSpeedCommandAndWait(uint8_t speed,
 // ---------------------------------------------------------------------------
 // Teardown (BLOCKING: full drain + explicit Cancel + message pump)
 // ---------------------------------------------------------------------------
+// Marshaled wrapper — dispatches to doDisconnectDevice on the BLE thread.
+// ---------------------------------------------------------------------------
 void WinRtBleManager::disconnectDevice()
+{
+    if (QThread::currentThread() == pimpl->bleThread)
+    {
+        doDisconnectDevice();
+        return;
+    }
+    if (!pimpl->bleThread->isRunning())
+        return;
+    QMetaObject::invokeMethod(this, [this]() {
+        doDisconnectDevice();
+    }, Qt::BlockingQueuedConnection);
+}
+
+// ---------------------------------------------------------------------------
+void WinRtBleManager::doDisconnectDevice()
 {
     const bool wasConnected = m_connected.load(std::memory_order_relaxed);
 

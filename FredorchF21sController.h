@@ -387,6 +387,25 @@ public:
     bool waitForBleNotifications(int timeoutMs = 25000);
 
     // -----------------------------------------------------------------
+    // waitForPendingEchoes — blocking wait until all dispatched write
+    // frames have received their echo (m_unconfirmed becomes empty).
+    //
+    // The worker thread processes echoes on every wake (Phase A of
+    // unifiedSendAndConfirm with an empty frame list). This function
+    // polls from the CALLING thread (UI / funscript) with a 5 ms tick,
+    // so it does NOT block the worker.
+    //
+    // Returns:
+    //   true  — all frames confirmed (m_unconfirmed empty)
+    //   false — timeout, OR a critical failure occurred (m_batchRetryFailed),
+    //           OR the worker is shutting down (m_shutdown).
+    //
+    // Default timeout 5000 ms is sufficient: each frame has a 2000 ms
+    // global deadline; a 14-frame batch worst-case ~40*13+2000 = 2520 ms.
+    // -----------------------------------------------------------------
+    bool waitForPendingEchoes(int timeoutMs = 5000);
+
+    // -----------------------------------------------------------------
     // readRegisters — blocking Modbus fn 0x03 read of `count` consecutive
     // holding registers starting at `regAddr`.
     //
@@ -525,6 +544,7 @@ private:
         std::condition_variable cv;
         uint64_t generation = 0;                  // bumped on every enqueue and stop()
         bool pendingStop = false;                 // high-priority stop request
+        bool pendingDisconnectStop = false;       // full stop sequence for disconnect()
         bool pendingInit = false;                 // send the Program Mode init sequence
         bool pendingProgramMode = false;          // explicit 0x0064=1 (re-enter Program Mode)
         std::deque<PendingCommand> pendingCommands;  // FIFO pipeline queue (user order)
@@ -682,6 +702,14 @@ private:
     // counter can read 0 while the worker has not even picked up the
     // pendingInit flag yet (false "verified" on a cold connect).
     std::atomic<uint64_t> m_initSeqDone { 0 };
+
+    // Monotonic completion token for the disconnect stop sequence.
+    // Bumped by the worker thread after the full stop (play-off + loop-off
+    // + zero slots + mode-off) is echo-confirmed. disconnect() snapshots
+    // this before enqueuing pendingDisconnectStop and waits until it
+    // advances, guaranteeing all stop frames are confirmed before the
+    // worker thread is joined and the BLE link is torn down.
+    std::atomic<uint64_t> m_disconnectStopDone { 0 };
 
     void startWorker();
     void stopWorker();

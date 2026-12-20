@@ -21,6 +21,7 @@
 
 #include <QObject>
 #include <QString>
+#include <QThread>
 #include <vector>
 #include <memory>
 #include <mutex>
@@ -260,6 +261,19 @@ signals:
     void errorOccurred(QString error);
 
 private:
+    // --- do* implementations (called on the BLE thread) ---
+    std::vector<BleDeviceInfo> doFindHismithDevices(int timeout_ms, const QString& matchName);
+    bool doConnectToDevice(uint64_t address, int timeout_ms);
+    bool doConnectFredorch(uint64_t address, int timeout_ms);
+    bool doSendSpeedCommand(uint8_t speed);
+    bool doSendRawFrame(const std::vector<uint8_t>& frame);
+    bool doSendRawFrameQueued(const std::vector<uint8_t>& frame);
+    bool doSendRawFrameAndWait(const std::vector<uint8_t>& frame,
+                               int timeout_ms, int* status_out);
+    bool doSendSpeedCommandAndWait(uint8_t speed,
+                                   int timeout_ms, int* status_out);
+    void doDisconnectDevice();
+
     std::vector<uint8_t> generateModbusPacketForSpeed(uint8_t speed);
     uint16_t calculateCRC16(const std::vector<uint8_t>& data);
 

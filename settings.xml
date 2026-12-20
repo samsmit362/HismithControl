@@ -1,26 +1,68 @@
 <settings>
- <max_allowed_hismith_speed>50</max_allowed_hismith_speed>
- <hismith_speed_for_set_initial_pos>5</hismith_speed_for_set_initial_pos>
- <min_funscript_relative_move>20</min_funscript_relative_move>
  <use_modify_funscript_functions>0</use_modify_funscript_functions>
  <functions_move_variants>[unchanged],[0.75:0.95],[0.25:0.05],[0.25:0.38|0.75:0.62],[0.25:0.12|0.75:0.87]</functions_move_variants>
  <functions_move_in_out_variants>[0-120:1/1|2/3|3/2|5/5|4/4];[0-120:1/1|2/3|3/2];[0-120:2/3];[0-120:3/2]</functions_move_in_out_variants>
  <functions_move_in_out_variant>1</functions_move_in_out_variant>
- <dt_for_get_cur_speed>60</dt_for_get_cur_speed>
- <min_dt_between_speed_changes>100</min_dt_between_speed_changes>
- <min_dt_start_for_speed_40>1000</min_dt_start_for_speed_40>
- <speed_change_delay>-1</speed_change_delay>
  <cpu_freezes_timeout>300</cpu_freezes_timeout>
  <search_ble_devices_timeout>5000</search_ble_devices_timeout>
- <funscript_time_shift_ms>-30</funscript_time_shift_ms>
+ <funscript_time_shift_ms>0</funscript_time_shift_ms>
  <funscript_time_shift_delta_ms>10</funscript_time_shift_delta_ms>
- <min_search_pos_dif>-10</min_search_pos_dif>
- <max_search_pos_dif>70</max_search_pos_dif>
  <B_range>[5-160][144-205][60-125]</B_range>
  <G_range>[35-210][120-155][10-110]</G_range>
- <max_telescopic_motor_rocker_arm_proportions>0.35</max_telescopic_motor_rocker_arm_proportions>
- <min_telescopic_motor_rocker_arm_center_x_proportions>0.5</min_telescopic_motor_rocker_arm_center_x_proportions>
- <max_telescopic_motor_rocker_arm_center_x_proportions>1</max_telescopic_motor_rocker_arm_center_x_proportions>
+ <linear_actuator_types>
+  <Hismith>
+   <max_allowed_hismith_speed>50</max_allowed_hismith_speed>
+   <hismith_speed_for_set_initial_pos>5</hismith_speed_for_set_initial_pos>
+   <min_funscript_relative_move>20</min_funscript_relative_move>
+   <dt_for_get_cur_speed>60</dt_for_get_cur_speed>
+   <min_dt_between_speed_changes>100</min_dt_between_speed_changes>
+   <min_dt_start_for_speed_40>1000</min_dt_start_for_speed_40>
+   <speed_change_delay>-1</speed_change_delay>
+   <min_search_pos_dif>-10</min_search_pos_dif>
+   <max_search_pos_dif>70</max_search_pos_dif>
+   <max_telescopic_motor_rocker_arm_proportions>0.35</max_telescopic_motor_rocker_arm_proportions>
+   <min_telescopic_motor_rocker_arm_center_x_proportions>0.5</min_telescopic_motor_rocker_arm_center_x_proportions>
+   <max_telescopic_motor_rocker_arm_center_x_proportions>1</max_telescopic_motor_rocker_arm_center_x_proportions>
+  </Hismith>
+  <FredorchF21S>
+   <max_device_pos>50</max_device_pos>
+   <max_segments>4</max_segments>
+   <max_segments_between_plateaus>2</max_segments_between_plateaus>
+   <max_originspeed_diff>1.25</max_originspeed_diff>
+   <max_planned_time_deviation>30.0</max_planned_time_deviation>
+   <max_planned_time_deviation_with_hold_zones>50.0</max_planned_time_deviation_with_hold_zones>
+   <max_result_time_deviation>100</max_result_time_deviation>
+   <add_available_time_on_max_speed_forward_ms>30.0</add_available_time_on_max_speed_forward_ms>
+   <add_available_time_on_max_speed_backward_ms>0.0</add_available_time_on_max_speed_backward_ms>
+   <min_plateau_planned_ms>300</min_plateau_planned_ms>
+   <min_plateau_result_ms>200</min_plateau_result_ms>
+   <min_move_duration_near_plateau_planned_ms>250</min_move_duration_near_plateau_planned_ms>
+   <min_move_duration_near_plateau_result_ms>200</min_move_duration_near_plateau_result_ms>
+   <min_stroke_duration_planned_ms>100</min_stroke_duration_planned_ms>
+   <min_stroke_duration_result_ms>80</min_stroke_duration_result_ms>
+   <min_time_reserve_for_set_single_slot>80</min_time_reserve_for_set_single_slot>
+   <min_stroke_wait_from_start_ms>100</min_stroke_wait_from_start_ms>
+   <min_segment_duration_forward_ms>80</min_segment_duration_forward_ms>
+   <min_segment_duration_backward_ms>100</min_segment_duration_backward_ms>
+   <max_stroke_delay_until_the_end_ms>0</max_stroke_delay_until_the_end_ms>
+   <min_time_offset_from_expected_time_to_action_start_ms_for_dir_check>100</min_time_offset_from_expected_time_to_action_start_ms_for_dir_check>
+   <max_hold_zone_epsilon>3</max_hold_zone_epsilon>
+   <fredorch_start_delay>50</fredorch_start_delay>
+   <fredorch_get_video_play_run_status_delay>100</fredorch_get_video_play_run_status_delay>
+   <delta_move_end_wait>50</delta_move_end_wait>
+   <max_pos_diff_on_single_move_mm>20.0</max_pos_diff_on_single_move_mm>
+   <max_finished_stroke_end_video_time_dif_ms>200</max_finished_stroke_end_video_time_dif_ms>
+   <final_stroke_wait>120</final_stroke_wait>
+   <max_peak_diff_err>200</max_peak_diff_err>
+   <direction_noise_threshold>2.5</direction_noise_threshold>
+   <direction_max_look_back_ms>400</direction_max_look_back_ms>
+   <find_turnaround_peak_noise_threshold>1.0</find_turnaround_peak_noise_threshold>
+   <find_turnaround_expected_peak_time_max_look_back_ms>400</find_turnaround_expected_peak_time_max_look_back_ms>
+   <stalled_noise_threshold>2.0</stalled_noise_threshold>
+   <stalled_max_dtime_ms>4000</stalled_max_dtime_ms>
+   <stalled_min_dtime_ms>1000</stalled_min_dtime_ms>
+  </FredorchF21S>
+ </linear_actuator_types>
  <req_webcam_name>Full HD webcam</req_webcam_name>
  <webcam_frame_width>1920</webcam_frame_width>
  <webcam_frame_height>1080</webcam_frame_height>
@@ -30,7 +72,7 @@
  <webcam_end_to_end_latency>62</webcam_end_to_end_latency>
  <intiface_central_client_url>ws://127.0.0.1</intiface_central_client_url>
  <intiface_central_client_port>12345</intiface_central_client_port>
- <hismith_device_name>Hismith Sex Machine</hismith_device_name>
+ <linear_actuator_device_name>Hismith Sex Machine</linear_actuator_device_name>
  <video_player_types>
   <VLC>
    <url>http://127.0.0.1</url>
@@ -48,6 +90,7 @@
  </video_player_types>
  <video_player_type>VLC</video_player_type>
  <device_connection_type>Direct Bluetooth LE (WinRT)</device_connection_type>
+ <active_linear_actuator_type_index>0</active_linear_actuator_type_index>
  <align_to_p_cores>1</align_to_p_cores>
  <hotkey_stop>Shift+Q</hotkey_stop>
  <hotkey_pause>Shift+W</hotkey_pause>
@@ -55,4 +98,6 @@
  <hotkey_use_modify_funscript_functions>Shift+B</hotkey_use_modify_funscript_functions>
  <hotkey_funscript_time_shift_up>Shift+T</hotkey_funscript_time_shift_up>
  <hotkey_funscript_time_shift_down>Shift+G</hotkey_funscript_time_shift_down>
+ <hotkey_max_device_pos_up>Shift+Y</hotkey_max_device_pos_up>
+ <hotkey_max_device_pos_down>Shift+U</hotkey_max_device_pos_down>
 </settings>

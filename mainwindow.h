@@ -82,7 +82,8 @@ extern QString g_modify_funscript_function_move_in_out_variants;
 extern int g_functions_move_in_out_variant;
 
 extern QString g_req_webcam_name;
-extern QString g_hismith_device_name;
+extern QString g_linear_actuator_device_name;
+extern int g_active_linear_actuator_type_index;
 extern std::vector<DeviceClass> g_myDevices;
 
 extern bool g_work_in_progress;
@@ -111,7 +112,7 @@ extern QString g_device_connection_type;
 
 extern int g_search_ble_devices_timeout;
 
-extern std::atomic<double> g_max_device_pos;
+extern std::atomic<int> g_max_device_pos;
 extern int g_max_segments;
 extern int g_max_segments_between_plateaus;
 extern int g_min_move_duration_near_plateau_planned_ms;
@@ -122,6 +123,8 @@ extern int g_min_segment_duration_forward_ms;
 extern int g_min_segment_duration_backward_ms;
 
 extern QString g_root_dir;
+
+extern fredorch_data g_fd;
 
 //---------------------------------------------------------------
 
@@ -136,6 +139,7 @@ void test_FredorchF21S();
 void get_performance_with_hismith(int hismith_speed);
 void get_webcam_latency();
 void test_camera();
+void test_camera_with_fredorch_f21s();
 void disconnect_from_hismith();
 bool connect_to_hismith();
 void error_msg(QString msg, cv::Mat* p_frame = NULL, cv::Mat* p_frame_upd = NULL, cv::Mat* p_prev_frame = NULL, int x1 = -1, int y1 = -1, int x2 = -1, int y2 = -1);
@@ -148,7 +152,7 @@ void get_statistics_with_fredorch(int start_speed, int end_speed, int max_pos);
 bool get_parsed_funscript_data(QString funscript_fname, std::vector<QPair<int, double>>& funscript_data_maped, speeds_data& all_speeds_data, QString* p_res_details = NULL);
 bool get_fredorch_funscript_data(QString funscript_fname, fredorch_funscript_data& ffd, QString* p_res_details = NULL);
 bool generate_fredorch_splined_funscript(const fredorch_funscript_data& ffd, int start_id, int set_time, int set_device_pos, int end_id,
-    const fredorch_data& fd, double max_device_pos, int num_movements, int max_segments, int max_segments_between_plateaus, int min_move_duration_near_plateau_ms, int min_plateau_ms, int min_stroke_duration_ms, int max_hold_zone_epsilon,
+    const fredorch_data& fd, int max_device_pos, int num_movements, int max_segments, int max_segments_between_plateaus, int min_move_duration_near_plateau_ms, int min_plateau_ms, int min_stroke_duration_ms, int max_hold_zone_epsilon,
     int min_segment_duration_forward_ms, int min_segment_duration_backward_ms,
     std::vector<fredorch_splined_data>& funscript_data_splined, QString* p_res_details = NULL);
 bool save_splined_funscript(QString save_path, const std::vector<fredorch_splined_data>& funscript_data_splined, int start_time, double start_device_pos, const fredorch_data& fd);
@@ -732,6 +736,7 @@ public:
     // fast responses (< 500 ms) before declaring the pipeline stable.
     // Blocking (up to timeoutMs, default 25 s). Returns true if stable.
     bool fredorch_waitForBleNotifications(int timeoutMs = 25000);
+    bool fredorch_waitForPendingEchoes(int timeoutMs = 5000);
 
     bool eventFilter(QObject* obj, QEvent* event);
     void RegisterHotKeys();
@@ -755,14 +760,13 @@ private slots:
     void handleTestButtonFredorchF21S();
     void handleTestConnectToFredorch();
     void handleTestDisconnectFromFredorch();
-    void handleTestFredorchStop();
-    void handleTestFredorchStartProgramMode();
     void handleTestFredorchMoveToForward();
     void handleTestFredorchMoveToBackward();
     void handleGetPerformance();
     void handleGetStatistics();
     void handleGetFredorchStatistics();
     void handleTestCameraButton();
+    void handleTestCameraWithFredorchF21S();
     void handleStopStart();
     void handlePauseStart();
     void handleResumeStart();
@@ -777,6 +781,11 @@ private slots:
     void handleExit();
     void handleSpeedLimitChanged();
     void handleMinRelativeMoveChanged();
+    void handleMaxDevicePosChanged();
+    void handleMaxSegmentsChanged();
+    void handleMaxSegmentsBetweenPlateausChanged();
+    void handleMinSegmentDurationForwardMsChanged();
+    void handleMinSegmentDurationBackwardMsChanged();
     void handleOpenFunscript();
     void handleCheckFunscript();
     void handleModifyFunscriptChanged();
